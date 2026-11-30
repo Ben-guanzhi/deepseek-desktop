@@ -1,0 +1,23 @@
+# Local binaries and backups
+deepseek-desktop.exe
+deepseek-desktop.exe~
+
+# Frontend deps and build outputs
+frontend/node_modules/
+frontend/dist/
+frontend/coverage/
+
+# Agent working dirs
+.workbuddy/
+
+# Editor / OS files
+.DS_Store
+Thumbs.db
+
+# Test temporary artifacts (flake/fix generated)
+.flake-*.txt
+.flake-*.log
+
+# Test verification snapshot artifacts
+.verify_*.png
+.verifymcp/

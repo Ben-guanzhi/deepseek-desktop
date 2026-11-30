@@ -1,0 +1,73 @@
+{
+  // deepseek-desktop 项目配置（config.jsonc）Schema
+  // 放在 <工作区>/.deepseek-desktop/config.jsonc，需在弹窗中信任工作区后生效。
+  // 字段是全局设置的**白名单子集**；未列出的字段（apiKey/baseURL/useGateway/
+  // mcpServers/sandbox 等）不可被项目覆盖。浅合并：出现即覆盖，未出现沿用全局。
+  // 编辑器装上本文件后可获得字段补全与悬停说明（VS Code: "json.schemas"）。
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "model": {
+      "type": "string",
+      "description": "本项目使用的模型名（覆盖全局默认）。端点与密钥不可在此配置。"
+    },
+    "instructionGlobs": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "项目指引文件的 glob（如 docs/*.md、spec/**/*.md）。替换全局配置；含 .. 或绝对路径会被拒绝。与 AGENTS.md 共用 5 文件预算。"
+    },
+    "toolOutputMaxLines": {
+      "type": "integer",
+      "minimum": 50,
+      "maximum": 100000,
+      "description": "单次工具输出最大行数（超出截断，模型可按提示用 read 取全量）。"
+    },
+    "toolOutputMaxBytes": {
+      "type": "integer",
+      "minimum": 1024,
+      "maximum": 4194304,
+      "description": "单次工具输出最大字节数。"
+    },
+    "retryEnabled": {
+      "type": "boolean",
+      "description": "429/5xx 自动重试开关。"
+    },
+    "retryMaxAttempts": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "最大重试次数。"
+    },
+    "retryBaseDelayMs": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "重试基础退避（毫秒，指数退避）。"
+    },
+    "compactionEnabled": {
+      "type": "boolean",
+      "description": "上下文压缩开关（本项目长会话的推荐配置在这里统一表达）。"
+    },
+    "compactionReserveTokens": {
+      "type": "integer",
+      "minimum": 1024,
+      "description": "压缩后预留 token 数。"
+    },
+    "compactionKeepRecentTokens": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "压缩时保留最近消息的 token 预算。"
+    },
+    "subagentEnabled": {
+      "type": "boolean",
+      "description": "允许模型派生后台子代理（spawn_agent）。"
+    },
+    "teamEnabled": {
+      "type": "boolean",
+      "description": "允许模型创建 agent 团队（team_create）。"
+    },
+    "codeModeEnabled": {
+      "type": "boolean",
+      "description": "允许模型用 JS 脚本批量调工具（codemode）。"
+    }
+  }
+}

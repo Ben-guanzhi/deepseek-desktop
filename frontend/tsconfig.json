@@ -1,0 +1,33 @@
+{
+  "compilerOptions": {
+    "target": "ES2020",
+    "useDefineForClassFields": true,
+    "lib": ["ES2020", "DOM", "DOM.Iterable"],
+    "module": "ESNext",
+    "skipLibCheck": true,
+
+    /* Bundler mode */
+    "moduleResolution": "bundler",
+    "allowImportingTsExtensions": true,
+    "resolveJsonModule": true,
+    "isolatedModules": true,
+    "noEmit": true,
+    "jsx": "react-jsx",
+
+    /* Linting */
+    "strict": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": false,
+    "noImplicitAny": false,
+    "noFallthroughCasesInSwitch": true,
+
+    /* 审计 C5（2026-11-16）：读入绑定生成物的 JSDoc 类型。
+       wails3 生成的绑定自带 @ts-check + 全量 JSDoc（chatservice.js 的方法签名、
+       models.js 的模型类）+ eventdata.d.ts 的 19 个事件负载类型——不开 allowJs
+       时 tsc 把整个绑定模块当隐式 any，53 处 as any 与 P13 式的负载混淆
+       （usageInfo/ChatUsageEvent）没有任何编译器兜底。开启后类型从生成物
+       流入消费侧，生成物自身不检查（checkJs 未开）。 */
+    "allowJs": true
+  },
+  "include": ["src", "bindings"],
+}

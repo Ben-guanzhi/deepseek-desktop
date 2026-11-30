@@ -1,0 +1,605 @@
+package main
+
+// subagent（GAP_PLAN B2a，对齐 DSH `dsh-subagent` / `tool-subagent`）。
+//
+// ── 是什么 ─────────────────────────────────────────────────────────────
+// 让一个会话能**派生子代理**：子代理是一个**完整的真实会话**（复用会话树、
+// 上下文压缩、undo/快照、权限门禁、worktree 隔离等全部基础设施），
+// 外加一条父子关系。父会话可以继续对话，子代理在后台跑，跑完把结果交回来。
+//
+// ── 为什么是「真会话」而不是新运行时 ──────────────────────────────────
+// DSH 的 subagent 服务有 139KB——因为它要重建一整套上下文/压缩/工具路由。
+// 本项目的会话模型已经具备全部能力，所以 subagent = 一个会话 + parent 指针：
+//   · RunRegistry 本来就按会话隔离（上限 3）→ 子代理直接占用配额，无需新运行时；
+//   · worktree 注册表本来就按会话隔离 → 子代理默认启用隔离，
+//     「并行改文件互不覆盖」的承诺天然成立；
+//   · 权限/快照/undo 全部按会话工作 → 不需要任何适配。
+//
+// ── 单层（B2a）的边界 ─────────────────────────────────────────────────
+// 本文件只实现**一层**：子代理自己不能再派生子代理（spawn 工具在子代理里不出现）。
+// DSH 有 delegation depth 控制；本项目用「子代理的工具集不含 spawn_agent」表达，
+// 更简单也更难出错（不需要在运行时传递深度）。
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/wailsapp/wails/v3/pkg/application"
+)
+
+// subagentState 子代理的运行时状态（内存态；会话本身在 DB 里）。
+type subagentState struct {
+	ChildID   string
+	ParentID  string
+	Prompt    string
+	CreatedAt int64
+	SettledAt int64
+	// state: running | done | failed | cancelled
+	State string
+	// 最终结果（done 时有值）
+	Result string
+	// 失败原因
+	Err string
+	// 是否启用了 worktree 隔离
+	Worktree bool
+	// Notify 是否在 settle 时给父会话发 subagent:settled 事件。
+	// 团队成员由 team:settled 统一通知，逐个发会造成 N 条噪音（B2b）。
+	Notify bool
+}
+
+// subagentRegistry 进程内的子代理运行时状态（childID → state）。
+//
+// 为什么在内存里：子代理是**运行时**概念（正在跑/已结束），
+// 重启后旧子代理的「运行中」状态没有意义。会话本身在 DB 里，
+// 重启后仍能通过 parent_session_id 看到父子关系与历史。
+var subagentRegistry = struct {
+	mu    sync.RWMutex
+	byID  map[string]*subagentState
+	order []string // 稳定顺序（便于 UI 列举）
+}{byID: map[string]*subagentState{}}
+
+// maxRunningSubagentsPerParent 每个父会话同时可运行的子代理上限（GAP_PLAN B2 风险项）。
+// 防止模型在一轮里滥派子代理打爆 token 配额；RunRegistry 的全局上限（3）是第二道闸。
+const maxRunningSubagentsPerParent = 2
+
+// countRunningSubagents 统计某父会话仍在运行的子代理数。
+func countRunningSubagents(parentID string) int {
+	subagentRegistry.mu.RLock()
+	defer subagentRegistry.mu.RUnlock()
+	n := 0
+	for _, s := range subagentRegistry.byID {
+		if s.ParentID == parentID && s.State == "running" {
+			n++
+		}
+	}
+	return n
+}
+
+// subagentHost 子代理宿主（由 ChatService 构造时注册）。
+//
+// 为什么用包级注册而不是逐层传参：subagent 工具需要 **ChatService** 才能启动
+// 子会话的 run（streamChat 是它的方法，且涉及 worktree/runs/钩子/MCP 注册表），
+// 而工具分派链（executeToolCtx）是自由函数、只有 toolExecOpts。
+// 把整个 ChatService 塞进 opts 会让每个工具都依赖它。
+//
+// 单例是安全的：本应用只有一个 ChatService（main.go 里 NewChatService 一次）。
+var subagentHost *ChatService
+
+// RegisterSubagentHost 注册子代理宿主（ChatService 构造后调用）。
+func RegisterSubagentHost(c *ChatService) { subagentHost = c }
+
+// ─────────────── 工具执行体（工具层调用）───────────────
+
+// execSpawnAgent spawn_agent 工具：派生子代理并立即返回其会话 ID。
+//
+// 立即返回（不阻塞等结果）——父会话可以继续对话，子代理在后台跑。
+// 结果用 agent_status / agent_result 轮询获取。
+func execSpawnAgent(ctx context.Context, call ToolCall, o toolExecOpts) (string, error) {
+	if subagentHost == nil {
+		return "", fmt.Errorf("子代理不可用（宿主未注册）")
+	}
+	prompt := strings.TrimSpace(argString(call.Arguments, "prompt"))
+	if prompt == "" {
+		prompt = strings.TrimSpace(argString(call.Arguments, "task"))
+	}
+	if prompt == "" {
+		return "", fmt.Errorf("spawn_agent 缺少 prompt 参数")
+	}
+	worktree := true // 默认隔离：并行改文件不互相覆盖
+	if v, ok := call.Arguments["worktree"]; ok {
+		if b, ok := v.(bool); ok {
+			worktree = b
+		}
+	}
+	childID, err := subagentHost.SpawnSubagent(ctx, o.sessionID, prompt, worktree)
+	if err != nil {
+		return "", err
+	}
+	st, ok := getSubagent(childID)
+	wt := "已启用"
+	if ok && !st.Worktree {
+		wt = "未启用（创建失败，退化为共享工作区）"
+	}
+	return fmt.Sprintf("子代理已启动：%s（worktree 隔离：%s）\n用 agent_status(\"%s\") 查进度，agent_result(\"%s\") 取结果。",
+		childID, wt, childID, childID), nil
+}
+
+// execAgentStatus agent_status 工具：查子代理进度。
+func execAgentStatus(ctx context.Context, call ToolCall, o toolExecOpts) (string, error) {
+	if subagentHost == nil {
+		return "", fmt.Errorf("子代理不可用（宿主未注册）")
+	}
+	id := strings.TrimSpace(argString(call.Arguments, "id"))
+	if id == "" {
+		return "", fmt.Errorf("agent_status 缺少 id 参数")
+	}
+	m, err := subagentHost.SubagentStatus(id)
+	if err != nil {
+		return "", err
+	}
+	return formatSubagentStatus(m), nil
+}
+
+// execAgentResult agent_result 工具：取子代理结果（未结束则返回当前状态）。
+func execAgentResult(ctx context.Context, call ToolCall, o toolExecOpts) (string, error) {
+	if subagentHost == nil {
+		return "", fmt.Errorf("子代理不可用（宿主未注册）")
+	}
+	id := strings.TrimSpace(argString(call.Arguments, "id"))
+	if id == "" {
+		return "", fmt.Errorf("agent_result 缺少 id 参数")
+	}
+	m, err := subagentHost.SubagentResult(id)
+	if err != nil {
+		return "", err
+	}
+	if settled, _ := m["settled"].(bool); !settled {
+		return fmt.Sprintf("子代理仍在运行中。\n%s", formatSubagentStatus(m)), nil
+	}
+	if state, _ := m["state"].(string); state == "failed" || state == "cancelled" {
+		return fmt.Sprintf("子代理未成功完成（%s）：%s", state, m["error"]), nil
+	}
+	result, _ := m["result"].(string)
+	if result == "" {
+		return "子代理已完成，但没有产出文本结果。", nil
+	}
+	return result, nil
+}
+
+// formatSubagentStatus 把状态 map 渲染成一行可读文本。
+func formatSubagentStatus(m map[string]any) string {
+	get := func(k string) string { s, _ := m[k].(string); return s }
+	state := get("state")
+	switch state {
+	case "done":
+		return "状态：已完成"
+	case "failed":
+		return fmt.Sprintf("状态：失败（%s）", get("error"))
+	case "cancelled":
+		return "状态：已取消"
+	default:
+		return "状态：运行中"
+	}
+}
+
+// getSubagent 读子代理状态。
+//
+// **必须返回副本**：注册表里存的是指针，而 setSubagentState 会在锁内
+// 通过指针原地改字段。若把指针交给读方，读方在锁外读 st.State 就与
+// 写方的 fn(s) 构成数据竞争（go test -race 实测捕获）。
+// 返回 subagentState 值（全为标量字段，拷贝即快照），读方拿到的是
+// 某一时刻的一致视图，锁外随便读都不会竞争。
+func getSubagent(childID string) (subagentState, bool) {
+	subagentRegistry.mu.RLock()
+	defer subagentRegistry.mu.RUnlock()
+	s, ok := subagentRegistry.byID[childID]
+	if !ok {
+		return subagentState{}, false
+	}
+	return *s, true
+}
+
+// listSubagents 列出某父会话的所有子代理（按创建时间）。同样返回副本切片。
+func listSubagents(parentID string) []subagentState {
+	subagentRegistry.mu.RLock()
+	defer subagentRegistry.mu.RUnlock()
+	var out []subagentState
+	for _, id := range subagentRegistry.order {
+		if s, ok := subagentRegistry.byID[id]; ok && s.ParentID == parentID {
+			out = append(out, *s)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt < out[j].CreatedAt })
+	return out
+}
+
+// setSubagentState 原子更新子代理状态。
+func setSubagentState(childID string, fn func(*subagentState)) {
+	subagentRegistry.mu.Lock()
+	defer subagentRegistry.mu.Unlock()
+	if s, ok := subagentRegistry.byID[childID]; ok {
+		fn(s)
+	}
+}
+
+// ── 终态钩子（B2b 团队调度器用）────────────────────────────────────────
+//
+// 团队需要在某个成员结束时被唤醒，以便启动下一个等待中的成员。
+// 与其把 ChatService 层层传进团队调度器，不如在这里留一个「终态回调」：
+// 任何让子代理进入终态的路径（正常/失败/取消/panic）都恰好触发一次。
+//
+// 钩子在**锁外**调用（finalizeSubagent 先释放 subagentRegistry 的锁、
+// 再释放 hooks 的锁），所以回调里可以安全地再次调度、甚至再创建子代理。
+var subagentSettleHooks = struct {
+	mu    sync.Mutex
+	hooks map[string][]func(subagentState)
+}{hooks: map[string][]func(subagentState){}}
+
+// onSubagentSettle 注册一次性终态回调（必须在启动 goroutine 之前注册）。
+func onSubagentSettle(childID string, fn func(subagentState)) {
+	subagentSettleHooks.mu.Lock()
+	defer subagentSettleHooks.mu.Unlock()
+	subagentSettleHooks.hooks[childID] = append(subagentSettleHooks.hooks[childID], fn)
+}
+
+// finalizeSubagent 是**唯一**写终态的出口：状态 + 事件 + 钩子，恰好一次。
+//
+// **first-wins**：只有非终态（running/pending）才会被改写。
+// 这一点至关重要——取消与 goroutine 的失败路径会竞争：
+// CancelSubagent / CancelTeam 同步调 runs.Cancel 后立刻置 cancelled，
+// 而 goroutine 要等 streamChat 返回 + 排空 delta（≥120ms）才置 failed。
+// 若允许覆盖，最终状态取决于谁跑得慢（实测是 flake）；first-wins 让
+// 「取消」稳定胜出，且多个成员的终态钩子同时到达时也只汇总一次。
+func finalizeSubagent(childID string, state, errText, result string) {
+	subagentRegistry.mu.Lock()
+	s, ok := subagentRegistry.byID[childID]
+	if !ok {
+		subagentRegistry.mu.Unlock()
+		return
+	}
+	switch s.State {
+	case "done", "failed", "cancelled":
+		subagentRegistry.mu.Unlock()
+		return // 已 settle，first-wins
+	}
+	s.State = state
+	s.Err = errText
+	s.Result = result
+	s.SettledAt = time.Now().UnixMilli()
+	st := *s // 锁内取快照，锁外只读
+	subagentRegistry.mu.Unlock()
+
+	if st.Notify {
+		emitSubagentSettled(application.Get(), SubagentSettledEvent{
+			ParentSessionID: st.ParentID,
+			ChildSessionID:  childID,
+			State:           state,
+			Error:           errText,
+			Result:          truncateText(result, 2000),
+		})
+	}
+	// 取出并清空钩子（一次性）；在锁外调用，允许回调重入调度器。
+	subagentSettleHooks.mu.Lock()
+	hs := subagentSettleHooks.hooks[childID]
+	delete(subagentSettleHooks.hooks, childID)
+	subagentSettleHooks.mu.Unlock()
+	for _, h := range hs {
+		h(st)
+	}
+}
+
+// ─────────────── 会话准备与运行（B2a 复用给 B2b）───────────────
+
+// prepareSubagentSession 建子会话 + 父子关系 + 标题 + 可选 worktree +
+// 注册运行时状态 + 落库用户消息。**不启动 goroutine**。
+//
+// initialState 允许团队先创建一批 "pending" 成员，由调度器按并发上限逐个启动。
+func (c *ChatService) prepareSubagentSession(ctx context.Context, parentSessionID, prompt, titlePrefix string, worktree bool, initialState string) (string, error) {
+	store, err := c.sessionStore()
+	if err != nil {
+		return "", err
+	}
+	parent, err := store.GetSession(parentSessionID)
+	if err != nil {
+		return "", fmt.Errorf("读取父会话失败: %w", err)
+	}
+	childID, err := store.CreateSessionInWorkspace(parent.WorkspaceID)
+	if err != nil {
+		return "", fmt.Errorf("创建子代理会话失败: %w", err)
+	}
+	if err := store.SetParentSession(childID, parentSessionID); err != nil {
+		return "", fmt.Errorf("建立父子关系失败: %w", err)
+	}
+	if err := store.RenameSession(childID, titlePrefix+truncateText(prompt, 24)); err != nil {
+		_ = err // 标题只是可读性，失败不致命
+	}
+
+	wtEnabled := false
+	if worktree {
+		if res, werr := c.worktrees.CreateWorktree(ctx, childID, parent.WorkspaceID); werr == nil {
+			wtEnabled = res.Info.Path != ""
+		}
+		// worktree 创建失败不阻断：退化为共享工作区（如实告知）
+	}
+
+	subagentRegistry.mu.Lock()
+	subagentRegistry.byID[childID] = &subagentState{
+		ChildID:   childID,
+		ParentID:  parentSessionID,
+		Prompt:    prompt,
+		CreatedAt: time.Now().UnixMilli(),
+		State:     initialState,
+		Worktree:  wtEnabled,
+		Notify:    true,
+	}
+	subagentRegistry.order = append(subagentRegistry.order, childID)
+	subagentRegistry.mu.Unlock()
+
+	// 任务作为**用户消息**落库（streamChat 的上下文来自库）。
+	if err := store.AppendMessage(childID, "user", prompt, "", false); err != nil {
+		return "", fmt.Errorf("写入子代理任务失败: %w", err)
+	}
+	return childID, nil
+}
+
+// runSubagentSession 启动一个已准备好的子代理的第一轮（后台 goroutine）。
+//
+// 取消语义：streamChat 自己建 runCtx 并登记进 RunRegistry，所以取消走
+// c.runs.Cancel(childID)（与前端「停止」同一通道）。
+//
+// **为什么要自己收 delta**：streamChat 只发事件、**不落库**（assistant 消息
+// 由前端 finalizeStream 持久化——这是本项目既有的分工）。子代理没有前端，
+// 所以必须由这里把增量收下来并落库，否则子会话里只有 user 消息、结果为空。
+//
+// **两个必须注意的时序**（都是实测踩出来的）：
+//  1. 退订要在 **goroutine 内**做——调用方立即返回，写在函数体 defer 里会
+//     在子代理还没开始跑时就退订。
+//  2. 排空也要在 goroutine 内、streamChat 返回**之后**做——Wails 的
+//     Event.Emit 是异步分发的，最后一帧 delta 可能还在途中；若把排空写成
+//     外层 defer，它会在函数返回时立即执行，那时子代理还没跑，排空的是空气。
+func (c *ChatService) runSubagentSession(childID, parentSessionID, prompt, workspaceID string) {
+	store, err := c.sessionStore()
+	if err != nil {
+		finalizeSubagent(childID, "failed", err.Error(), "")
+		return
+	}
+	// pending → running（团队调度器创建成员时初态是 pending）。
+	// 只从 pending 转 running：若成员已被 team_cancel 置为终态，这里**不覆盖**，
+	// 也不启动 goroutine（否则取消团队时会有「刚 picked up 但还没启动」的成员复活）。
+	setSubagentState(childID, func(s *subagentState) {
+		if s.State == "pending" {
+			s.State = "running"
+		}
+	})
+	if st, ok := getSubagent(childID); !ok || st.State != "running" {
+		return
+	}
+
+	var content strings.Builder
+	var deltaCh chan string
+	var unsub func()
+	if app := application.Get(); app != nil {
+		deltaCh = make(chan string, 4096)
+		unsub = app.Event.On("chat:delta", func(ev *application.CustomEvent) {
+			var d string
+			var sid string
+			switch v := ev.Data.(type) {
+			case chatDelta:
+				d, sid = v.Delta, v.SessionID
+			case map[string]any:
+				d, _ = v["delta"].(string)
+				sid, _ = v["sessionID"].(string)
+			}
+			if sid != "" && sid != childID {
+				return
+			}
+			select {
+			case deltaCh <- d:
+			default: // 通道满（异常）→ 丢弃，不阻塞事件分发
+			}
+		})
+	}
+
+	go func() {
+		if unsub != nil {
+			defer unsub()
+		}
+		defer func() {
+			// panic 兜底：不能让子代理 goroutine 静默死掉
+			if r := recover(); r != nil {
+				finalizeSubagent(childID, "failed", fmt.Sprintf("子代理 panic: %v", r), "")
+			}
+		}()
+		runErr := c.streamChat(c.ctx, childID, []ChatMessage{{Role: "user", Content: prompt}}, "", workspaceID)
+
+		// 排空在途 delta（异步分发的最后一帧）。放在这里、streamChat 之后，
+		// 才是「子代理真的跑完了」的时刻。
+		if deltaCh != nil {
+			quiet := 120 * time.Millisecond
+			limit := time.After(3 * time.Second)
+		drain:
+			for {
+				select {
+				case d := <-deltaCh:
+					content.WriteString(d)
+				case <-time.After(quiet):
+					break drain
+				case <-limit:
+					break drain
+				}
+			}
+		}
+
+		if runErr != nil {
+			finalizeSubagent(childID, "failed", runErr.Error(), "")
+			return
+		}
+		result := strings.TrimSpace(content.String())
+		if result != "" {
+			if appendErr := store.AppendMessage(childID, "assistant", result, "", false); appendErr != nil {
+				finalizeSubagent(childID, "failed", fmt.Sprintf("子代理完成，但结果落库失败: %v", appendErr), "")
+				return
+			}
+		} else {
+			// 兜底：从库里读最后一条 assistant（例如工具循环里已有输出）
+			if msgs, merr := store.GetMessages(childID); merr == nil {
+				for i := len(msgs) - 1; i >= 0; i-- {
+					if msgs[i].Role == "assistant" && strings.TrimSpace(msgs[i].Content) != "" {
+						result = msgs[i].Content
+						break
+					}
+				}
+			}
+		}
+		finalizeSubagent(childID, "done", "", result)
+	}()
+}
+
+// SpawnSubagent 创建子代理会话并启动它的第一轮。
+//
+// 参数：
+//   · parentSessionID 父会话
+//   · prompt          子代理的任务
+//   · worktree        是否启用 worktree 隔离（默认 true——并行改文件不互相覆盖）
+//
+// 返回子代理会话 ID。错误时返回 error（调用方如实报给模型）。
+func (c *ChatService) SpawnSubagent(ctx context.Context, parentSessionID, prompt string, worktree bool) (string, error) {
+	prompt = strings.TrimSpace(prompt)
+	if prompt == "" {
+		return "", fmt.Errorf("子代理任务内容为空")
+	}
+
+	// 配额检查（GAP_PLAN B2 风险项）：每父会话同时最多 2 个运行中的子代理。
+	// 放在建会话之前，避免超限时留下空的孤儿会话。
+	if n := countRunningSubagents(parentSessionID); n >= maxRunningSubagentsPerParent {
+		return "", fmt.Errorf("当前父会话已有 %d 个运行中的子代理（上限 %d），请等其中一个结束后再派生，或用 agent_status / agent_result 查询它们",
+			n, maxRunningSubagentsPerParent)
+	}
+
+	childID, err := c.prepareSubagentSession(ctx, parentSessionID, prompt, "↳ ", worktree, "running")
+	if err != nil {
+		return "", err
+	}
+	store, err := c.sessionStore()
+	if err != nil {
+		return "", err
+	}
+	p, err := store.GetSession(parentSessionID)
+	if err != nil {
+		return "", fmt.Errorf("读取父会话失败: %w", err)
+	}
+	c.runSubagentSession(childID, parentSessionID, prompt, p.WorkspaceID)
+	return childID, nil
+}
+
+// SetParentSession 建立父子关系（B2a）。
+// 审计 J1（SICP 抽象屏障一致性）：并发子代理 spawn 与消息追加可能同时写 sessions 表，
+// 与其他会话写操作一样走 busy 重试（SQLite 单写者下 BUSY 不该让父子关系丢失）。
+func (s *SessionStore) SetParentSession(childID, parentID string) error {
+	return s.withBusyRetry(func() error {
+		_, err := s.db.Exec(`UPDATE sessions SET parent_session_id=? WHERE id=?`, parentID, childID)
+		return err
+	})
+}
+
+// ParentSessionID 读某会话的父会话 ID（NULL → 空串）。
+func (s *SessionStore) ParentSessionID(sessionID string) (string, error) {
+	var p sql.NullString
+	if err := s.db.QueryRow(`SELECT parent_session_id FROM sessions WHERE id=?`, sessionID).Scan(&p); err != nil {
+		return "", err
+	}
+	return p.String, nil
+}
+
+// SubagentStatus 查询子代理状态（绑定给前端/模型）。
+func (c *ChatService) SubagentStatus(childID string) (map[string]any, error) {
+	st, ok := getSubagent(childID)
+	if !ok {
+		return nil, fmt.Errorf("未知的子代理会话: %s", childID)
+	}
+	return map[string]any{
+		"childId":   st.ChildID,
+		"parentId":  st.ParentID,
+		"state":     st.State,
+		"prompt":    truncateText(st.Prompt, 200),
+		"worktree":  st.Worktree,
+		"createdAt": st.CreatedAt,
+		"settledAt": st.SettledAt,
+		"result":    truncateText(st.Result, 4000),
+		"error":     st.Err,
+	}, nil
+}
+
+// SubagentResult 取子代理结果，未结束时返回当前状态（不阻塞）。
+//
+// 设计说明：刻意**不做成阻塞式**——模型可以轮询，父会话不被卡住。
+// DSH 的 result 工具会阻塞至 settle；本项目的对话是流式的、用户可中断，
+// 阻塞式 API 会让「取结果」变成不可取消的操作。轮询 + 状态可见更安全。
+func (c *ChatService) SubagentResult(childID string) (map[string]any, error) {
+	st, ok := getSubagent(childID)
+	if !ok {
+		return nil, fmt.Errorf("未知的子代理会话: %s", childID)
+	}
+	// 用同一个快照构造返回，避免再查一次注册表出现前后不一致。
+	m := map[string]any{
+		"childId":   st.ChildID,
+		"parentId":  st.ParentID,
+		"state":     st.State,
+		"prompt":    truncateText(st.Prompt, 200),
+		"worktree":  st.Worktree,
+		"createdAt": st.CreatedAt,
+		"settledAt": st.SettledAt,
+		"result":    truncateText(st.Result, 4000),
+		"error":     st.Err,
+	}
+	m["settled"] = st.State == "done" || st.State == "failed" || st.State == "cancelled"
+	return m, nil
+}
+
+// ListSubagents 列出父会话的子代理（绑定给前端 UI）。
+func (c *ChatService) ListSubagents(parentSessionID string) ([]map[string]any, error) {
+	list := listSubagents(parentSessionID)
+	out := make([]map[string]any, 0, len(list))
+	for _, st := range list {
+		out = append(out, map[string]any{
+			"childId":   st.ChildID,
+			"state":     st.State,
+			"prompt":    truncateText(st.Prompt, 120),
+			"worktree":  st.Worktree,
+			"createdAt": st.CreatedAt,
+			"settledAt": st.SettledAt,
+		})
+	}
+	return out, nil
+}
+
+// CancelSubagent 取消子代理（停止其运行中的轮次）。
+//
+// 注意与「排队中」的区分：RunRegistry 的槽位是排队语义，cancel 只影响
+// 已 Begin 成功、真正在跑的轮次；pending 成员（团队里尚未启动）由
+// finalizeSubagent 直接置终态即可，不需要动 RunRegistry。
+func (c *ChatService) CancelSubagent(childID string) error {
+	st, ok := getSubagent(childID)
+	if !ok {
+		return fmt.Errorf("未知的子代理会话: %s", childID)
+	}
+	if st.State == "running" {
+		c.runs.Cancel(childID)
+	}
+	finalizeSubagent(childID, "cancelled", "用户取消", "")
+	return nil
+}
+
+// truncateText 截断文本（按 rune，避免切断多字节字符）。
+func truncateText(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n]) + "…"
+}
