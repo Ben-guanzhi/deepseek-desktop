@@ -43,10 +43,10 @@ type claudeExportFile struct {
 
 // claudeMessage 新导出消息。
 type claudeMessage struct {
-	UUID              string `json:"uuid"`
-	Sender            string `json:"sender"` // human | assistant
-	Text              string `json:"text"`
-	Content           []struct {
+	UUID    string `json:"uuid"`
+	Sender  string `json:"sender"` // human | assistant
+	Text    string `json:"text"`
+	Content []struct {
 		Type string `json:"type"`
 		Text string `json:"text"`
 	} `json:"content"`
@@ -448,10 +448,10 @@ func sortPreviewByLastAt[T previewWithLastAt](items []T) {
 	}
 }
 
-func (x chatgptImportPreview) lastAt() int64    { return x.LastAt }
-func (x claudeImportPreview) lastAt() int64     { return x.LastAt }
-func (x deepseekImportPreview) lastAt() int64   { return x.LastAt }
-func (x genericImportPreview) lastAt() int64    { return x.LastAt }
+func (x chatgptImportPreview) lastAt() int64  { return x.LastAt }
+func (x claudeImportPreview) lastAt() int64   { return x.LastAt }
+func (x deepseekImportPreview) lastAt() int64 { return x.LastAt }
+func (x genericImportPreview) lastAt() int64  { return x.LastAt }
 
 // ── Wails 绑定（U2/U3）────────────────────────────────────────────
 

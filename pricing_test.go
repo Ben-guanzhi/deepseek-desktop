@@ -30,10 +30,10 @@ func TestPricingMatchPrecedence(t *testing.T) {
 		model string
 		want  float64
 	}{
-		{"deepseek-reasoner", 5},         // 精确胜出
-		{"deepseek-reasoner-v2", 3},      // 最长前缀胜出
-		{"deepseek-chat", 1},             // 中等前缀
-		{"gpt-4o", 9},                    // 仅兜底
+		{"deepseek-reasoner", 5},    // 精确胜出
+		{"deepseek-reasoner-v2", 3}, // 最长前缀胜出
+		{"deepseek-chat", 1},        // 中等前缀
+		{"gpt-4o", 9},               // 仅兜底
 	}
 	for _, c := range cases {
 		r, ok := tbl.matchRule(c.model)
@@ -129,10 +129,10 @@ func TestPricingDirtyCachedTokensClamped(t *testing.T) {
 
 func TestValidatePricingDropsBadRules(t *testing.T) {
 	tbl, err := validatePricing(PricingTable{Rules: []PriceRule{
-		{Match: "  ", InputPerMTok: 1, OutputPerMTok: 1},        // 空 match → 丢
-		{Match: "neg", InputPerMTok: -1, OutputPerMTok: 1},      // 负价 → 丢
-		{Match: "ok", InputPerMTok: 1, OutputPerMTok: 2},        // 保留
-		{Match: "ok", InputPerMTok: 3, OutputPerMTok: 4},        // 后者覆盖
+		{Match: "  ", InputPerMTok: 1, OutputPerMTok: 1},   // 空 match → 丢
+		{Match: "neg", InputPerMTok: -1, OutputPerMTok: 1}, // 负价 → 丢
+		{Match: "ok", InputPerMTok: 1, OutputPerMTok: 2},   // 保留
+		{Match: "ok", InputPerMTok: 3, OutputPerMTok: 4},   // 后者覆盖
 	}})
 	if err != nil {
 		t.Fatal(err)
@@ -215,13 +215,16 @@ func TestPricingLoadCorruptFallsBackWithReason(t *testing.T) {
 }
 
 func TestFormatCost(t *testing.T) {
-	cases := []struct{ amount float64; cur, want string }{
-		{0, "USD", ""},                        // 0 → 空（不显示）
-		{0.0000004, "USD", "$4.00e-07"},       // 极小值用科学计数
-		{0.000123, "USD", "$0.000123"},        // 单请求常见量级
-		{0.5, "CNY", "¥0.5000"},               // 中等量级
-		{12.5, "USD", "$12.50"},               // 大额
-		{0.001, "EUR", "EUR 0.001000"},        // 未知币种显示代码
+	cases := []struct {
+		amount    float64
+		cur, want string
+	}{
+		{0, "USD", ""},                  // 0 → 空（不显示）
+		{0.0000004, "USD", "$4.00e-07"}, // 极小值用科学计数
+		{0.000123, "USD", "$0.000123"},  // 单请求常见量级
+		{0.5, "CNY", "¥0.5000"},         // 中等量级
+		{12.5, "USD", "$12.50"},         // 大额
+		{0.001, "EUR", "EUR 0.001000"},  // 未知币种显示代码
 	}
 	for _, c := range cases {
 		if got := FormatCost(c.amount, c.cur); got != c.want {

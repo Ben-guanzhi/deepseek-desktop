@@ -86,9 +86,13 @@ type Scheduler struct {
 var scheduler *Scheduler
 
 // RegisterScheduler 注册全局调度器并启动 tick 循环。
+// Phase 6：同时把调度器收编进 AppContext（供 GetTyped 业务解析）。
 func RegisterScheduler(c *ChatService) {
 	scheduler = NewScheduler(c)
 	scheduler.Start()
+	if c.ctx != nil {
+		c.ctx.Set("scheduler", scheduler)
+	}
 }
 
 // NewScheduler 构造（不启动）。
@@ -242,7 +246,7 @@ func (s *Scheduler) nextRunAfter(j ScheduledJob, now int64) int64 {
 
 // nextDailyMs 计算「从 from 开始的下一个 daily HH:MM」的毫秒时间戳（本地时区）。
 // 每天 0 点基准 + 偏移；若今天的时间已过则取明天。DST 由 time 包处理
-//（不存在的本地时间被跳过，重复的一次取较早——与本项目调度测试同一语义）。
+// （不存在的本地时间被跳过，重复的一次取较早——与本项目调度测试同一语义）。
 func nextDailyMs(hour, minute *int, from time.Time) int64 {
 	h, m := 9, 0 // 默认每天 09:00
 	if hour != nil {

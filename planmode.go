@@ -59,11 +59,48 @@ const planGuidance = `## 计划模式（当前处于计划模式）
 
 计划应包含：目标、要改动的文件与改动点、执行顺序、验证方式、以及任何需要用户拍板的取舍。`
 
-// planReviewRegistry 待审阅的计划（请求 ID → 结果 channel）。
+// planReviewTable 待审阅的计划（请求 ID → 结果 channel）。
+// Phase 6 收编单例：可注册进 AppContext，经工具链透传，取代全局旁路。
 // 与 question / confirm 两个注册表分离——三者的回填语义各不相同。
-var planReviewRegistry struct {
+type planReviewTable struct {
 	mu      sync.Mutex
 	pending map[string]chan planReviewResult
+}
+
+// planReviewRegistry 全局默认实例（作为 AppContext 注册的默认值；测试用）。
+var planReviewRegistry = &planReviewTable{}
+
+// register 登记一个待审阅计划（请求 ID → channel）。
+func (t *planReviewTable) register(id string, ch chan planReviewResult) {
+	t.mu.Lock()
+	if t.pending == nil {
+		t.pending = map[string]chan planReviewResult{}
+	}
+	t.pending[id] = ch
+	t.mu.Unlock()
+}
+
+// delete 移除一个待审阅计划（无论是否有结果）。
+func (t *planReviewTable) delete(id string) {
+	t.mu.Lock()
+	delete(t.pending, id)
+	t.mu.Unlock()
+}
+
+// respond 回填审阅结果（无对应请求时忽略）。
+func (t *planReviewTable) respond(id string, res planReviewResult) {
+	t.mu.Lock()
+	ch := t.pending[id]
+	if ch != nil {
+		delete(t.pending, id)
+	}
+	t.mu.Unlock()
+	if ch != nil {
+		select {
+		case ch <- res:
+		default:
+		}
+	}
 }
 
 // planReviewResult 计划审阅结果。
@@ -74,9 +111,9 @@ type planReviewResult struct {
 
 // planReviewRequest 发往前端的计划审阅负载。
 type planReviewRequest struct {
-	ID       string `json:"id"`
-	Plan     string `json:"plan"`
-	Heading  string `json:"heading"` // 计划的第一个 # 标题（展示用，无则空）
+	ID        string `json:"id"`
+	Plan      string `json:"plan"`
+	Heading   string `json:"heading"` // 计划的第一个 # 标题（展示用，无则空）
 	SessionID string `json:"sessionID,omitempty"`
 }
 
@@ -157,7 +194,10 @@ func (c *ChatService) sessionPlanGuidance(sessionID string) string {
 //   - plan 必须是非空 markdown 且以 `# 标题` 开头；
 //   - 用户批准 → 关闭计划模式，工具结果提示「开始执行」；
 //   - 用户保留 → 返回错误（带上反馈），模型据此修订后再次提交。
-func execExitPlanMode(ctx context.Context, sessionID string, store *SessionStore, call ToolCall) (string, error) {
+func execExitPlanMode(ctx context.Context, sessionID string, store *SessionStore, reviews *planReviewTable, call ToolCall) (string, error) {
+	if reviews == nil {
+		reviews = planReviewRegistry
+	}
 	plan := strings.TrimSpace(argString(call.Arguments, "plan"))
 	if !regexpPlanHeading.MatchString(plan) {
 		return "", fmt.Errorf("exit_plan_mode 需要非空的 markdown 计划，且以 `# 标题` 开头")
@@ -178,17 +218,8 @@ func execExitPlanMode(ctx context.Context, sessionID string, store *SessionStore
 		return "", err
 	}
 	ch := make(chan planReviewResult, 1)
-	planReviewRegistry.mu.Lock()
-	if planReviewRegistry.pending == nil {
-		planReviewRegistry.pending = map[string]chan planReviewResult{}
-	}
-	planReviewRegistry.pending[id] = ch
-	planReviewRegistry.mu.Unlock()
-	defer func() {
-		planReviewRegistry.mu.Lock()
-		delete(planReviewRegistry.pending, id)
-		planReviewRegistry.mu.Unlock()
-	}()
+	reviews.register(id, ch)
+	defer reviews.delete(id)
 
 	app := application.Get()
 	if app == nil {
@@ -217,18 +248,7 @@ func execExitPlanMode(ctx context.Context, sessionID string, store *SessionStore
 
 // RespondPlanReview 前端回填计划审阅结果（绑定）。
 func (c *ChatService) RespondPlanReview(id string, approved bool, feedback string) {
-	planReviewRegistry.mu.Lock()
-	ch := planReviewRegistry.pending[id]
-	if ch != nil {
-		delete(planReviewRegistry.pending, id)
-	}
-	planReviewRegistry.mu.Unlock()
-	if ch != nil {
-		select {
-		case ch <- planReviewResult{Approved: approved, Feedback: feedback}:
-		default:
-		}
-	}
+	c.planReviews().respond(id, planReviewResult{Approved: approved, Feedback: feedback})
 }
 
 // firstMarkdownHeading 取 markdown 的第一个 # 标题文本（无则空串）。

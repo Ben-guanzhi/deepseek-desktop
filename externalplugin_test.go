@@ -323,8 +323,8 @@ func TestSanitizeExternalPlugins(t *testing.T) {
 	// 归一逻辑单独验证：一个带 Events 的条目（含未知钩子/空白/大小写混合）
 	norm := sanitizeExternalPlugins([]ExternalPluginConfig{{
 		Name: "n", Command: "x.exe", Enabled: true,
-		Args: []string{" --json ", "", " -v "},
-		Env:  []string{"A=1", "  ", "BAD"},
+		Args:   []string{" --json ", "", " -v "},
+		Env:    []string{"A=1", "  ", "BAD"},
 		Events: []string{" TOOL_CALL ", "unknown_hook", ""},
 	}})
 	if len(norm) != 1 {

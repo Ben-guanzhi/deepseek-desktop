@@ -48,14 +48,14 @@ const (
 
 // 权限动作（对齐 OpenCode 的 action 目录，映射本项目的工具）。
 const (
-	ActionRead               = "read"
-	ActionEdit               = "edit" // 覆盖 write/edit/write_file
-	ActionShell              = "shell"
-	ActionGlob               = "glob" // ls/find
-	ActionGrep               = "grep"
-	ActionSkill              = "skill"
-	ActionExternalDirectory  = "external_directory"
-	ActionMCP                = "mcp" // P5-2：MCP 工具（`<server>_<tool>` 限定名作为 resource）
+	ActionRead              = "read"
+	ActionEdit              = "edit" // 覆盖 write/edit/write_file
+	ActionShell             = "shell"
+	ActionGlob              = "glob" // ls/find
+	ActionGrep              = "grep"
+	ActionSkill             = "skill"
+	ActionExternalDirectory = "external_directory"
+	ActionMCP               = "mcp" // P5-2：MCP 工具（`<server>_<tool>` 限定名作为 resource）
 )
 
 // PermissionRule 一条有序规则。
@@ -175,7 +175,7 @@ func (p *PermissionSet) AddAllow(action, resource string) error {
 	if resource == "" {
 		return nil
 	}
-		p.mu.Lock()
+	p.mu.Lock()
 	// 语义 deny 检查：若任何 deny 规则已能匹配该资源（或该资源能匹配某 deny 模式），
 	// 忽略本次请求——语义检查用 Evaluate 的同一套匹配，而非字符串相等。
 	denyMatches := false

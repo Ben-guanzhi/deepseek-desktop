@@ -179,8 +179,6 @@ func TestAclSandboxNoUnrestrictedFallback(t *testing.T) {
 	}
 }
 
-
-
 // TestAclSandboxWiredIntoShellTool 验证开关确实接到了 shell 执行链上。
 //
 // 这是「实机验证模型不肯配合」时的确定性替代：直接调 execBashWithProgress

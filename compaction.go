@@ -199,7 +199,7 @@ func findCutPoint(msgs []ChatMessage, keepRecent int) (cut int, split bool) {
 		return 0, false
 	}
 	// 从末尾向前累积，**包含跨过预算的那一条**（Pi: "accumulating ... until
-// keepRecentTokens is reached"）。这样保留量 >= 预算，而不是刚好差一条。
+	// keepRecentTokens is reached"）。这样保留量 >= 预算，而不是刚好差一条。
 	total := 0
 	idx := len(msgs)
 	for i := len(msgs) - 1; i >= 0; i-- {
@@ -526,8 +526,8 @@ func contextEntriesFor(branch []StoredEntry) (entries []StoredEntry, summary str
 type ContextView struct {
 	Entries []StoredEntry
 	// Effective 每个条目应用 context_edit 后的内容（key 为条目 uid）。
-	Effective map[string]string
-	Summary   string
+	Effective  map[string]string
+	Summary    string
 	Compaction *StoredEntry
 	// BranchSummaries 挂在**活动分支节点**上的分支摘要（按时间升序）。
 	// 与 Summary 一样作为 system 消息注入，但来源是用户/模型显式生成的
@@ -806,8 +806,8 @@ func (c *ChatService) compactContext(sessionID, reason, baseURL, apiKey, model s
 	}
 	// P5-1：compaction 钩子（可改写摘要文本；例如脱敏或补齐文件清单）。
 	if res := c.dispatchHook(context.Background(), HookCompaction, &HookEvent{
-		SessionID:          sessionID,
-		CompactionSummary:  summary,
+		SessionID:         sessionID,
+		CompactionSummary: summary,
 	}); res.Rewrite != "" {
 		summary = res.Rewrite
 	}

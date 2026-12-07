@@ -178,7 +178,7 @@ func (s *UpdateService) checkUpdate(ctx context.Context) (UpdateInfo, error) {
 	info := UpdateInfo{
 		CurrentVersion: appVersion,
 		CheckedAtMs:    time.Now().UnixMilli(),
-		SigningReady:  len(keys) > 0,
+		SigningReady:   len(keys) > 0,
 	}
 	if url == "" {
 		info.Reason = "未配置更新源（发布渠道），自动更新未启用"

@@ -126,8 +126,8 @@ func TestDeepseekImportExporterForm(t *testing.T) {
 		"messages": []any{
 			map[string]any{"role": "user", "content": "什么是默克尔树", "timestamp": 1700000000},
 			map[string]any{
-				"role":    "assistant",
-				"content": map[string]any{"thinking_chain": "先定义结构", "final_answer": "默克尔树是一种哈希树"},
+				"role":      "assistant",
+				"content":   map[string]any{"thinking_chain": "先定义结构", "final_answer": "默克尔树是一种哈希树"},
 				"timestamp": 1700000030,
 			},
 		},
@@ -182,7 +182,7 @@ func TestDeepseekImportChatMappingForm(t *testing.T) {
 			"n2": map[string]any{
 				"parent": "n1", "children": []string{},
 				"message": map[string]any{
-					"model": "deepseek-reasoner",
+					"model":     "deepseek-reasoner",
 					"fragments": []any{map[string]any{"type": "RESPONSE", "content": "第一个回答"}},
 				},
 			},

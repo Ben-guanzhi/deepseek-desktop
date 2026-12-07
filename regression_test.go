@@ -158,7 +158,7 @@ func newTestApp(t *testing.T) *application.App {
 func TestFixAConfirmCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if got := requestToolConfirmCtx(ctx, "bash", "echo hi", "", "", ""); got != "reject" {
+	if got := requestToolConfirmCtx(ctx, toolConfirmRegistry, "bash", "echo hi", "", "", ""); got != "reject" {
 		t.Fatalf("已取消的确认应返回 reject，实际 %q", got)
 	}
 	toolConfirmRegistry.mu.Lock()

@@ -55,6 +55,7 @@ var windowsOnlyDangerousTokens = []string{
 //   - 按分隔符处理只会更严格（拆出的子命令逐条过权限），方向 fail-closed：
 //     PS 反引号续行符本就被危险 token 拒绝；heredoc 正文行会被当作独立子命令
 //     逐条求权限（过严可接受，过松不可接受）。
+//
 // PowerShell 的 `;` 同样适用；`&&` 在 PS7 可用，在 5.1 中会被识别为
 // 未预期的 token——按「拆分」处理不会更危险（拆出来的子命令仍逐条过权限）。
 func scanShellCommand(command string) ([]string, error) {

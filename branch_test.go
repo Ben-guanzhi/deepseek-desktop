@@ -454,6 +454,7 @@ func TestBuildBranchSummaryPrompt(t *testing.T) {
 		}
 	}
 }
+
 // TestCloneTitleSuffix /clone 与 /fork 的标题后缀可区分（侧栏一眼识别来源）。
 func TestCloneTitleSuffix(t *testing.T) {
 	store, sid, uids := newBranchHarness(t)

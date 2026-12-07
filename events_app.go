@@ -92,10 +92,10 @@ type ToolEndEvent struct {
 
 // CompactionStartEvent 压缩开始。
 type CompactionStartEvent struct {
-	SessionID       string `json:"sessionID"`
-	Reason          string `json:"reason"` // threshold | manual | overflow
-	TokensBefore    int    `json:"tokensBefore"`
-	MessagesToSum   int    `json:"messagesToSummarize"`
+	SessionID     string `json:"sessionID"`
+	Reason        string `json:"reason"` // threshold | manual | overflow
+	TokensBefore  int    `json:"tokensBefore"`
+	MessagesToSum int    `json:"messagesToSummarize"`
 }
 
 // CompactionEndEvent 压缩结束（成功或失败都会发）。
@@ -137,8 +137,8 @@ func emitUsage(app *application.App, sessionID string, u *usageInfo) {
 // ToolDiffEvent 一次写改类工具造成的文件改动（P1-4）。
 // 前端据此渲染可折叠的红/绿行 diff；同一消息下可累积多条。
 type ToolDiffEvent struct {
-	SessionID string `json:"sessionID"`
-	CallID    string `json:"callID"`
+	SessionID string   `json:"sessionID"`
+	CallID    string   `json:"callID"`
 	Diff      ToolDiff `json:"diff"`
 }
 
@@ -242,6 +242,7 @@ func emitSubagentSettled(app *application.App, ev SubagentSettledEvent) {
 	}
 	app.Event.Emit("subagent:settled", ev)
 }
+
 // emitTeamSettled 通知父会话：团队已结束（B2b）。
 func emitTeamSettled(app *application.App, ev TeamSettledEvent) {
 	if app == nil {

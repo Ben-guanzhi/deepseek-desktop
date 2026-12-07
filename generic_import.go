@@ -399,4 +399,3 @@ func (s *SessionStore) GenericImportExecute(paths []string) dshImportResult {
 	}
 	return res
 }
-

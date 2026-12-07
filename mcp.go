@@ -130,12 +130,12 @@ type mcpToolRef struct {
 // MCPRegistry 管理若干 stdio MCP 服务器：按需启动、缓存 tools/list、暴露限定名工具。
 // 并发安全：配置更新与工具查询可并行进行。
 type MCPRegistry struct {
-	mu         sync.RWMutex
-	cfgs       []MCPServerConfig
-	servers    map[string]*mcpServer      // stdio 服务器（按 Name）
+	mu          sync.RWMutex
+	cfgs        []MCPServerConfig
+	servers     map[string]*mcpServer     // stdio 服务器（按 Name）
 	httpServers map[string]*mcpHTTPClient // C1：HTTP 服务器（按 Name）
-	byTool     map[string]mcpToolRef      // `<server>_<tool>` → ref
-	dirty      bool                       // 配置变更后需重新同步
+	byTool      map[string]mcpToolRef     // `<server>_<tool>` → ref
+	dirty       bool                      // 配置变更后需重新同步
 }
 
 // NewMCPRegistry 创建注册表；cfgs 可为空（此时工具集为空，行为与未启用 MCP 一致）。
@@ -464,16 +464,16 @@ type mcpServer struct {
 	cfg MCPServerConfig
 
 	// mu 守护进程句柄、id 分配、pending 表与工具缓存。
-	mu      sync.Mutex
-	cmd     *exec.Cmd
-	stdin   io.WriteCloser
-	stdout  io.ReadCloser
-	nextID  int64
-	pending map[int64]chan mcpResponse
-	tools   []MCPToolDef
+	mu        sync.Mutex
+	cmd       *exec.Cmd
+	stdin     io.WriteCloser
+	stdout    io.ReadCloser
+	nextID    int64
+	pending   map[int64]chan mcpResponse
+	tools     []MCPToolDef
 	readyFlag bool
-	closed  bool
-	done    chan struct{}
+	closed    bool
+	done      chan struct{}
 
 	closeOnce sync.Once
 
@@ -719,9 +719,9 @@ func (s *mcpServer) readLoop() {
 // dispatch 解析一帧并把响应交给对应 pending 通道。无 id 的帧（通知）忽略。
 func (s *mcpServer) dispatch(line []byte) {
 	var env struct {
-		ID     *int64         `json:"id"`
+		ID     *int64          `json:"id"`
 		Result json.RawMessage `json:"result"`
-		Error  *mcpRPCError   `json:"error"`
+		Error  *mcpRPCError    `json:"error"`
 	}
 	if err := json.Unmarshal(line, &env); err != nil {
 		return

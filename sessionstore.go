@@ -106,7 +106,7 @@ type AutoBackupConfig struct {
 
 // SessionStore 基于 SQLite 的会话持久化。
 type SessionStore struct {
-	db *sql.DB
+	db  *sql.DB
 	dir string
 
 	// backupMu 保护自动备份三字段与定时任务的启停。
@@ -1131,12 +1131,12 @@ func (s *SessionStore) ListBackups() ([]BackupInfo, error) {
 // 重开会把陈旧 WAL 回放到已恢复的数据上，造成数据损坏（见 ANALYSIS.md §2 C1）。
 //
 // 最小安全纪律（审计 A8，2026-11-13）：**先验证、先留退路、再破坏**。
-//   1. 备份先经只读 quick_check 验证——失败即返回，当前数据库分毫未动；
-//   2. 当前库在被覆盖前**复制**保留为 `sessions.db.pre-restore-<ms>`（不删除）——
-//      恢复了一个坏备份或用户后悔时可手工还原。注意是 copy 不是 rename：
-//      批量把数据文件改名成新扩展名会触发安全软件的勒索行为启发式
-//      （火绒 ADV:Ransom/Genalocker.A 实测误报，见 §8.3）；
-//   3. 恢复完成后 reopen 内部再跑一次 quick_check 兜底。
+//  1. 备份先经只读 quick_check 验证——失败即返回，当前数据库分毫未动；
+//  2. 当前库在被覆盖前**复制**保留为 `sessions.db.pre-restore-<ms>`（不删除）——
+//     恢复了一个坏备份或用户后悔时可手工还原。注意是 copy 不是 rename：
+//     批量把数据文件改名成新扩展名会触发安全软件的勒索行为启发式
+//     （火绒 ADV:Ransom/Genalocker.A 实测误报，见 §8.3）；
+//  3. 恢复完成后 reopen 内部再跑一次 quick_check 兜底。
 func (s *SessionStore) RestoreFromBackup(backupPath string) error {
 	// 校验备份：必须是数据目录 backups/ 下的真实文件，拒绝任意路径读取/覆盖。
 	info, err := os.Stat(backupPath)
@@ -1882,7 +1882,6 @@ func migrateSchemaTx(tx *sql.Tx, current int) error {
 	}
 	return nil
 }
-
 
 // columnExists 检查表中是否存在指定列。
 func columnExists(db *sql.DB, table, col string) bool {

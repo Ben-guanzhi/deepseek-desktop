@@ -114,8 +114,8 @@ func TestExtractPdfTextTooLarge(t *testing.T) {
 // TestExtractPdfTextGarbage 非 PDF 数据 → 明确错误而非 panic。
 func TestExtractPdfTextGarbage(t *testing.T) {
 	for name, in := range map[string]string{
-		"empty":   "",
-		"text":    base64.StdEncoding.EncodeToString([]byte("not a pdf at all")),
+		"empty":     "",
+		"text":      base64.StdEncoding.EncodeToString([]byte("not a pdf at all")),
 		"truncated": base64.StdEncoding.EncodeToString([]byte("%PDF-1.4\nbroken")),
 	} {
 		svc := &ChatService{}

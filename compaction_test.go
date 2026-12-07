@@ -52,10 +52,10 @@ func TestEstimateTokens(t *testing.T) {
 // TestResolveContextWindow 手动配置 > 按模型覆盖 > 静态表 > 保守默认。
 func TestResolveContextWindow(t *testing.T) {
 	cases := []struct {
-		name    string
+		name     string
 		settings Settings
-		model   string
-		want    int
+		model    string
+		want     int
 	}{
 		{"手动配置优先", Settings{CompactionContextWindow: 100000, CompactionModelOverrides: map[string]int{"m": 50000}}, "m", 100000},
 		{"按模型覆盖", Settings{CompactionModelOverrides: map[string]int{"m": 50000}}, "m", 50000},

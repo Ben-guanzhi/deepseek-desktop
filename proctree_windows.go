@@ -15,11 +15,11 @@ import (
 func prepareProcessGroup(cmd *exec.Cmd) {}
 
 var (
-	kernel32           = syscall.NewLazyDLL("kernel32.dll")
-	procOpenProcess    = kernel32.NewProc("OpenProcess")
-	procGetProcessTimes = kernel32.NewProc("GetProcessTimes")
+	kernel32                       = syscall.NewLazyDLL("kernel32.dll")
+	procOpenProcess                = kernel32.NewProc("OpenProcess")
+	procGetProcessTimes            = kernel32.NewProc("GetProcessTimes")
 	procQueryFullProcessImageNameW = kernel32.NewProc("QueryFullProcessImageNameW")
-	procCloseHandle    = kernel32.NewProc("CloseHandle")
+	procCloseHandle                = kernel32.NewProc("CloseHandle")
 )
 
 const processQueryLimitedInformation = 0x1000
@@ -57,6 +57,7 @@ func processImageName(pid int) string {
 //  1. PID 仍存在（OpenProcess）；
 //  2. 进程映像与我们启动的一致（QueryFullProcessImageName 对比 cmd.Path）——
 //     不一致 = PID 已被复用，绝不 taskkill。
+//
 // 兜底 `cmd.Process.Kill()` 走**我们自己持有的句柄**，天然免疫 PID 复用。
 func killWholeTree(cmd *exec.Cmd) {
 	if cmd == nil || cmd.Process == nil {

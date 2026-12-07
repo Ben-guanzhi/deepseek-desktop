@@ -133,10 +133,10 @@ func TestCodeModeSandboxNoHostAccess(t *testing.T) {
 	env := newCodeTestEnv(t, "")
 	// 尝试访问宿主全局/Node 式模块
 	for name, script := range map[string]string{
-		"require":   `try { require("fs") } catch(e) { return "no-require" }`,
-		"process":   `try { return typeof process } catch(e) { return "no-process" }`,
+		"require":    `try { require("fs") } catch(e) { return "no-require" }`,
+		"process":    `try { return typeof process } catch(e) { return "no-process" }`,
 		"globalThis": `try { return typeof globalThis.require } catch(e) { return "err" }`,
-		"import":    `try { import x from "fs"; return "imported" } catch(e) { return "no-import" }`,
+		"import":     `try { import x from "fs"; return "imported" } catch(e) { return "no-import" }`,
 	} {
 		out, err := execCodeMode(env, script)
 		if err != nil {
@@ -171,9 +171,9 @@ func TestCodeModeEmptyScript(t *testing.T) {
 // TestStripCodeFence 围栏剥离。
 func TestStripCodeFence(t *testing.T) {
 	cases := map[string]string{
-		"```js\nreturn 1;\n```":       "return 1;",
+		"```js\nreturn 1;\n```":         "return 1;",
 		"```javascript\nreturn 2;\n```": "return 2;",
-		"return 3;":                   "return 3;",
+		"return 3;":                     "return 3;",
 	}
 	for in, want := range cases {
 		if got := stripCodeFence(in); got != want {

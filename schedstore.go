@@ -110,7 +110,7 @@ func (s *SessionStore) DeleteJob(jobID string) error {
 }
 
 // DeleteJobsBySession 级联清理：删除会话时连带删掉它名下的作业
-//（会话没了作业无处落 prompt，保留只会永远失败）。
+// （会话没了作业无处落 prompt，保留只会永远失败）。
 func (s *SessionStore) DeleteJobsBySession(sessionID string) error {
 	_, err := s.db.Exec(`DELETE FROM scheduled_jobs WHERE owner_session_id=?`, sessionID)
 	return err

@@ -28,7 +28,7 @@ import (
 // 所以只断言语义不变量（不伪装成回答 + 提及未回答），不断言具体路径。
 // 超时设 1s，保证无论走哪条分支本用例都快速返回。
 func TestAskQuestionDegradesWhenUnanswered(t *testing.T) {
-	ans := askQuestionCtx(context.Background(), "", "用哪个方案？", nil, 1)
+	ans := askQuestionCtx(context.Background(), questionRegistry, "", "用哪个方案？", nil, 1)
 	if ans == "" {
 		t.Fatal("降级说明不能为空")
 	}
@@ -44,7 +44,7 @@ func TestAskQuestionDegradesWhenUnanswered(t *testing.T) {
 func TestAskQuestionTimeoutCancelled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	ans := askQuestionCtx(ctx, "", "问题", nil, 5)
+	ans := askQuestionCtx(ctx, questionRegistry, "", "问题", nil, 5)
 	if strings.Contains(ans, "用户回答：") {
 		t.Fatalf("已取消的会话不应拿到回答: %q", ans)
 	}
@@ -53,7 +53,7 @@ func TestAskQuestionTimeoutCancelled(t *testing.T) {
 // TestExecQuestionEmptyQuestion 空问题直接返回错误说明。
 func TestExecQuestionEmptyQuestion(t *testing.T) {
 	call := ToolCall{ID: "q1", Name: "question", Arguments: map[string]any{}}
-	ans, err := execQuestion(context.Background(), call, "")
+	ans, err := execQuestion(context.Background(), call, "", questionRegistry)
 	if err != nil {
 		t.Fatalf("空问题应是降级说明而非 error: %v", err)
 	}
@@ -70,7 +70,7 @@ func TestExecQuestionArrayChoices(t *testing.T) {
 		"choices":  []any{"A：乐观锁", "B：分布式锁"},
 		"timeout":  float64(1),
 	}}
-	ans, err := execQuestion(context.Background(), call, "")
+	ans, err := execQuestion(context.Background(), call, "", questionRegistry)
 	if err != nil {
 		t.Fatalf("choices 数组不应报错: %v", err)
 	}
@@ -85,7 +85,7 @@ func TestExecQuestionStringChoices(t *testing.T) {
 		"question": "选哪个？",
 		"choices":  "A | B",
 	}}
-	ans, err := execQuestion(context.Background(), call, "")
+	ans, err := execQuestion(context.Background(), call, "", questionRegistry)
 	if err != nil {
 		t.Fatalf("choices 字符串不应报错: %v", err)
 	}
@@ -120,7 +120,7 @@ func TestAskQuestionRegistryRoundtrip(t *testing.T) {
 			time.Sleep(10 * time.Millisecond)
 		}
 	}()
-	ans := askQuestionCtx(context.Background(), "", "选哪个方案？", nil, -1)
+	ans := askQuestionCtx(context.Background(), questionRegistry, "", "选哪个方案？", nil, -1)
 	// 无 UI 时 askQuestionCtx 在注册前就返回降级（application.Get()==nil），
 	// 所以这里实际走的是降级分支——注册表回填测试改由下面的手工注入验证。
 	if ans == "" {
@@ -158,7 +158,7 @@ func TestExecQuestionAnswerPrefix(t *testing.T) {
 		"question": "问题",
 		"timeout":  float64(1),
 	}}
-	ans, _ := execQuestion(context.Background(), call, "")
+	ans, _ := execQuestion(context.Background(), call, "", questionRegistry)
 	if strings.HasPrefix(ans, "用户回答：") {
 		t.Fatalf("降级说明不应伪装成用户回答: %q", ans)
 	}

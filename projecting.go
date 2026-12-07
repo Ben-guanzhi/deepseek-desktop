@@ -246,11 +246,11 @@ func collectInstructionFilesUncached(workDir string, globs []string, maxFiles in
 // 只过滤 `**` 的隐式递归；显式段（pattern 里写明的目录名）不过滤，
 // `build/**/*.md` 这类有意配置不受影响。
 var globIgnoreDirs = map[string]bool{
-	"node_modules":       true,
-	".git":               true,
-	".svn":               true,
-	".hg":                true,
-	".deepseek-desktop":  true,
+	"node_modules":      true,
+	".git":              true,
+	".svn":              true,
+	".hg":               true,
+	".deepseek-desktop": true,
 }
 
 // globFiles 支持 `**` 的递归 glob。

@@ -53,7 +53,7 @@ type HookEvent struct {
 	PromptContent string
 
 	// 压缩相关（HookCompaction）
-	CompactionPrompt string
+	CompactionPrompt  string
 	CompactionSummary string
 }
 
@@ -167,8 +167,8 @@ func (r *HookRegistry) Dispatch(ctx context.Context, name HookName, ev *HookEven
 	r.mu.RUnlock()
 
 	var (
-		out   HookOutcome
-		errs  []error
+		out  HookOutcome
+		errs []error
 	)
 	for _, h := range list {
 		if h.Disabled || h.Handler == nil {

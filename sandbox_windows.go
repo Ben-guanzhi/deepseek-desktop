@@ -180,8 +180,8 @@ func grantAclSid(path string, sid *windows.SID) error {
 		AccessMode:        windows.GRANT_ACCESS,
 		Inheritance:       windows.SUB_CONTAINERS_AND_OBJECTS_INHERIT,
 		Trustee: windows.TRUSTEE{
-			TrusteeForm: windows.TRUSTEE_IS_SID,
-			TrusteeType: windows.TRUSTEE_IS_UNKNOWN,
+			TrusteeForm:  windows.TRUSTEE_IS_SID,
+			TrusteeType:  windows.TRUSTEE_IS_UNKNOWN,
 			TrusteeValue: windows.TrusteeValue(unsafe.Pointer(sid)),
 		},
 	}
@@ -278,10 +278,10 @@ func hasAclSid(path string, sid *windows.SID) (bool, error) {
 
 // aclSandbox 一个工作区的 ACL 沙箱上下文。
 type aclSandbox struct {
-	workspace  string
-	capSID     *windows.SID
-	capSIDStr  string
-	tempDir    string
+	workspace string
+	capSID    *windows.SID
+	capSIDStr string
+	tempDir   string
 }
 
 // newAclSandbox 为工作区准备 ACL 沙箱：造能力 SID 并授予工作区访问权。

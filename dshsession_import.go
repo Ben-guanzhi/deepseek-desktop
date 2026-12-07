@@ -64,10 +64,10 @@ type dshImportPreview struct {
 
 // dshImportResult 导入执行结果。
 type dshImportResult struct {
-	Imported int      `json:"imported"`           // 成功导入的会话数
-	Skipped  int      `json:"skipped"`            // 跳过（空会话/解析失败）
-	NewIDs   []string `json:"newSessionIds"`      // 新建会话 ID
-	Errors   []string `json:"errors,omitempty"`   // 逐会话错误
+	Imported int      `json:"imported"`         // 成功导入的会话数
+	Skipped  int      `json:"skipped"`          // 跳过（空会话/解析失败）
+	NewIDs   []string `json:"newSessionIds"`    // 新建会话 ID
+	Errors   []string `json:"errors,omitempty"` // 逐会话错误
 }
 
 // discoverDshSessions 扫描 ~/.dsh/sessions 下全部会话文件。
@@ -155,12 +155,12 @@ type parsedDshSession struct {
 		CreatedAt int64  `json:"createdAt"`
 		CWD       string `json:"cwd"`
 	}
-	Title        string
-	Model        string
-	Messages     []importedMessagePair
-	FirstAt      int64
-	LastAt       int64
-	TotalEvents  int
+	Title       string
+	Model       string
+	Messages    []importedMessagePair
+	FirstAt     int64
+	LastAt      int64
+	TotalEvents int
 }
 
 // importedMessagePair 一条导入消息（role+content+reasoning+attachments）。
@@ -428,7 +428,8 @@ func previewDshSession(c dshSessionCandidate) dshImportPreview {
 }
 
 // importDshSession 把一个 DSH 会话写入本项目 store（复用 AppendMessageFull 通道）。
-func importDshSession(s *SessionStore, c dshSessionCandidate) (string, error) {	p, err := parseDshSessionFile(c.Path)
+func importDshSession(s *SessionStore, c dshSessionCandidate) (string, error) {
+	p, err := parseDshSessionFile(c.Path)
 	if err != nil {
 		return "", err
 	}

@@ -33,18 +33,18 @@ type dshPluginConfig struct {
 
 // dshPluginHost 长驻宿主进程。
 type dshPluginHost struct {
-	mu        sync.Mutex
-	cmd       *exec.Cmd
-	stdin     interface{ Write([]byte) (int, error) }
-	closed    bool
-	pending   map[string]chan dshWaterfallResult
-	nextID    int
-	plugins   []dshPluginInfo
-	failed    []dshPluginInfo
-	configs   map[string]any // P2-2：插件 Config schema（schemastery → 简化描述）
-	emitBacklog int          // P3-1：观察型事件在途计数（积压保护）
-	emitDropped int          // P3-1：累计丢弃数
-	startedAt time.Time
+	mu          sync.Mutex
+	cmd         *exec.Cmd
+	stdin       interface{ Write([]byte) (int, error) }
+	closed      bool
+	pending     map[string]chan dshWaterfallResult
+	nextID      int
+	plugins     []dshPluginInfo
+	failed      []dshPluginInfo
+	configs     map[string]any // P2-2：插件 Config schema（schemastery → 简化描述）
+	emitBacklog int            // P3-1：观察型事件在途计数（积压保护）
+	emitDropped int            // P3-1：累计丢弃数
+	startedAt   time.Time
 }
 
 // dshPluginInfo ready 消息里的插件条目。
@@ -211,7 +211,10 @@ func getDshPluginHost(ctx context.Context) (*dshPluginHost, error) {
 				h.mu.Lock()
 				h.plugins, h.failed, h.configs = msg.Plugins, msg.Failed, msg.Configs
 				h.mu.Unlock()
-				select { case readyCh <- struct{}{}: default: }
+				select {
+				case readyCh <- struct{}{}:
+				default:
+				}
 			case "waterfall-result":
 				h.mu.Lock()
 				ch := h.pending[msg.ID]
@@ -333,7 +336,8 @@ func (h *dshPluginHost) EmitAsync(event string, payload map[string]any) {
 
 // RunWaterfall 把 Go 侧事件交给插件瀑布（阻塞等结果；ctx 可取消）。
 // modified=false 且 error 空 → 无插件参与或未改写，调用方按原 payload 继续。
-func (h *dshPluginHost) RunWaterfall(ctx context.Context, event string, payload map[string]any) (dshWaterfallResult, error) {	h.mu.Lock()
+func (h *dshPluginHost) RunWaterfall(ctx context.Context, event string, payload map[string]any) (dshWaterfallResult, error) {
+	h.mu.Lock()
 	if h.closed {
 		h.mu.Unlock()
 		return dshWaterfallResult{}, fmt.Errorf("宿主已关闭")

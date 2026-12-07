@@ -315,7 +315,7 @@ func parseCSSVars(block string) map[string]string {
 }
 
 // 小工具（统一计时入口，便于将来替换来源）。
-func timeNow() int64 { return time.Now().UnixMilli() }
+func timeNow() int64            { return time.Now().UnixMilli() }
 func sinceMS(start int64) int64 { return time.Now().UnixMilli() - start }
 
 // 确保 context 包被使用（执行器接受 ctx 的调用路径）。

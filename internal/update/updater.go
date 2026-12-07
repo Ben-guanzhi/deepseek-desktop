@@ -207,9 +207,9 @@ func CheckWith(ctx context.Context, url, currentVersion string, keys PublicKeySe
 	}
 	res := CheckResult{
 		CurrentVersion: currentVersion,
-		LatestVersion: m.Version,
-		Manifest:      m,
-		CheckedAtMs:   time.Now().UnixMilli(),
+		LatestVersion:  m.Version,
+		Manifest:       m,
+		CheckedAtMs:    time.Now().UnixMilli(),
 	}
 	res.Available = IsNewer(m.Version, currentVersion)
 	return res, nil

@@ -166,8 +166,9 @@ func encodePowershellScript(s string) string {
 // 为什么需要它：探针（`echo <marker> & cd & set`）会追加在命令之后，
 // 若直接写进输出缓冲，探针内容（cwd + 全量环境变量）会**污染实时输出**，
 // 并在最终结果里留下垃圾。分流后：
-//   · 用户输出照常流向 UI（实时）与结果缓冲；
-//   · 探针输出单独收集，用于更新会话状态。
+//
+//	· 用户输出照常流向 UI（实时）与结果缓冲；
+//	· 探针输出单独收集，用于更新会话状态。
 //
 // 实现要点：按行切分（Write 边界可能落在标记中间），
 // 标记所在行可能带用户输出的前缀（如 `echo -n foo` 后紧跟标记），
@@ -341,5 +342,3 @@ func isAbsPath(p string) bool {
 	}
 	return strings.HasPrefix(p, `\\`) || strings.HasPrefix(p, "/")
 }
-
-

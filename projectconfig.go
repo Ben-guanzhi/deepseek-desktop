@@ -58,9 +58,9 @@ type projectConfig struct {
 	RetryMaxAttempts *int  `json:"retryMaxAttempts,omitempty"`
 	RetryBaseDelayMs *int  `json:"retryBaseDelayMs,omitempty"`
 	// 压缩（P0-2）
-	CompactionEnabled         *bool `json:"compactionEnabled,omitempty"`
-	CompactionReserveTokens   *int  `json:"compactionReserveTokens,omitempty"`
-	CompactionKeepRecentTokens *int `json:"compactionKeepRecentTokens,omitempty"`
+	CompactionEnabled          *bool `json:"compactionEnabled,omitempty"`
+	CompactionReserveTokens    *int  `json:"compactionReserveTokens,omitempty"`
+	CompactionKeepRecentTokens *int  `json:"compactionKeepRecentTokens,omitempty"`
 	// 能力开关（与全局同级：项目明确声明「本项目需要」）
 	SubagentEnabled *bool `json:"subagentEnabled,omitempty"`
 	TeamEnabled     *bool `json:"teamEnabled,omitempty"`

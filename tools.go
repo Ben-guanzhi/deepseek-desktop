@@ -159,8 +159,8 @@ func ToolDefinition() []map[string]any {
 			"向用户提问并等待回答（回答会作为本工具的结果返回给你，本轮继续）。用于：方案有分歧需要用户拍板、缺少必要信息、用户要求确认后再继续。不要用于可以用工具自己查到的事实。",
 			map[string]any{
 				"question": toolParam("string", "要问用户的问题（一句话，具体明确）"),
-				"choices": toolParam("array", "可选：候选项列表（2-4 个），如 [\"A：乐观锁\", \"B：分布式锁\"]。给了则用户大概率从中选择。"),
-				"timeout": toolParam("number", "等待回答的秒数（默认 120；-1 表示一直等待直到本轮被取消）"),
+				"choices":  toolParam("array", "可选：候选项列表（2-4 个），如 [\"A：乐观锁\", \"B：分布式锁\"]。给了则用户大概率从中选择。"),
+				"timeout":  toolParam("number", "等待回答的秒数（默认 120；-1 表示一直等待直到本轮被取消）"),
 			}, []string{"question"}),
 
 		toolFunction("create_worktree",
@@ -239,12 +239,28 @@ type toolExecOpts struct {
 	// confirm：Code Mode 的内部工具调用要走同一套确认门禁。
 	confirm ConfirmFuncCtx
 	// armGoal/disarmGoal：goal 自动续跑许可的回调（D1）。可为 nil（测试场景）。
-	armGoal   func()
+	armGoal    func()
 	disarmGoal func()
 	// createWorktree：D5 create_worktree 工具的执行回调（ChatService 注册）。
 	createWorktree func() (WorktreeCreateResult, error)
 	// onDeliverables：D7 present 工具的持久化回调（ChatService 注册）。
 	onDeliverables func([]Deliverable)
+	// mcpSource：MCP 工具源（Phase 6 收编单例：经工具链透传，取代 GetMCPSource 全局旁路）。
+	mcpSource MCPToolSource
+	// queues：每文件 mutation queue 表（Phase 6 收编单例：经工具链透传，取代全局旁路）。
+	queues *mutationQueueTable
+	// goalLifecycles：goal 工具生命周期注册表（Phase 6 收编单例：经工具链透传，取代全局旁路）。
+	goalLifecycles *goalLifecycleTable
+	// repeat：重复调用劝导表（Phase 6 收编单例：经工具链透传，取代全局旁路）。
+	repeat *repeatReminder
+	// planReviews：计划审阅注册表（Phase 6 收编单例：经工具链透传，取代全局旁路）。
+	planReviews *planReviewTable
+	// questions：提问注册表（Phase 6 收编单例：经工具链透传，取代全局旁路）。
+	questions *questionTable
+	// scheduler：定时任务调度器（Phase 6 收编单例：经工具链透传，取代全局旁路）。
+	scheduler *Scheduler
+	// subagents：子代理运行时注册表（Phase 6 收编单例：经工具链透传，取代全局旁路）。
+	subagents *subagentRegistryTable
 }
 
 // toolExecOpt 可选回调的设置项（可变参数，避免改动所有 exec* 的签名）。
@@ -258,6 +274,46 @@ func withSessionID(sid string) toolExecOpt {
 // withStore 注入会话存储（todo 工具的持久化用）。
 func withStore(s *SessionStore) toolExecOpt {
 	return func(o *toolExecOpts) { o.store = s }
+}
+
+// withMCPSource 注入 MCP 工具源（Phase 6：替代 GetMCPSource 全局旁路）。
+func withMCPSource(s MCPToolSource) toolExecOpt {
+	return func(o *toolExecOpts) { o.mcpSource = s }
+}
+
+// withMutationQueues 注入每文件 mutation queue 表（Phase 6：替代全局旁路）。
+func withMutationQueues(q *mutationQueueTable) toolExecOpt {
+	return func(o *toolExecOpts) { o.queues = q }
+}
+
+// withGoalLifecycles 注入 goal 工具生命周期注册表（Phase 6：替代全局旁路）。
+func withGoalLifecycles(t *goalLifecycleTable) toolExecOpt {
+	return func(o *toolExecOpts) { o.goalLifecycles = t }
+}
+
+// withRepeat 注入重复调用劝导表（Phase 6：替代全局旁路）。
+func withRepeat(r *repeatReminder) toolExecOpt {
+	return func(o *toolExecOpts) { o.repeat = r }
+}
+
+// withPlanReviews 注入计划审阅注册表（Phase 6：替代全局旁路）。
+func withPlanReviews(t *planReviewTable) toolExecOpt {
+	return func(o *toolExecOpts) { o.planReviews = t }
+}
+
+// withQuestions 注入提问注册表（Phase 6：替代全局旁路）。
+func withQuestions(t *questionTable) toolExecOpt {
+	return func(o *toolExecOpts) { o.questions = t }
+}
+
+// withScheduler 注入定时任务调度器（Phase 6：替代全局旁路）。
+func withScheduler(s *Scheduler) toolExecOpt {
+	return func(o *toolExecOpts) { o.scheduler = s }
+}
+
+// withSubagents 注入子代理运行时注册表（Phase 6：替代全局旁路）。
+func withSubagents(t *subagentRegistryTable) toolExecOpt {
+	return func(o *toolExecOpts) { o.subagents = t }
 }
 
 // withAclSandbox 注入 ACL 沙箱开关（A4）。
@@ -291,8 +347,6 @@ func withCreateWorktree(fn func() (WorktreeCreateResult, error)) toolExecOpt {
 func withDeliverables(fn func([]Deliverable)) toolExecOpt {
 	return func(o *toolExecOpts) { o.onDeliverables = fn }
 }
-
-
 
 // withDiffSink 注入 diff 回调：写改类工具在改动文件后上报结构化 diff。
 func withDiffSink(fn func(ToolDiff)) toolExecOpt {
@@ -344,6 +398,132 @@ func withFileToolTimeout(ctx context.Context, name string, fn func(ctx context.C
 	}
 }
 
+// toolHandler 内置工具的统一执行签名（Phase 5：executeToolCtx 的 if-else 链改为注册表分派）。
+type toolHandler func(ctx context.Context, call ToolCall, o toolExecOpts, workDir string, wrapped ConfirmFunc, progress func(string), opts []toolExecOpt) (string, error)
+
+// registerBuiltin 把一个执行器注册到多个工具名下（多别名共用）。
+func registerBuiltin(m map[string]toolHandler, names []string, h toolHandler) {
+	for _, n := range names {
+		m[n] = h
+	}
+}
+
+// builtinTools 内置工具注册表（懒加载）：工具名 → 执行器。
+// 由 executeToolCtx 经查表分派，取代原先的 switch-case 链。
+// 用 sync.Once 懒构建，避免与 execCodemode→executeToolCtx 形成包级初始化环。
+var (
+	builtinToolsOnce sync.Once
+	builtinToolsMap  map[string]toolHandler
+)
+
+func getBuiltinTools() map[string]toolHandler {
+	builtinToolsOnce.Do(func() { builtinToolsMap = buildBuiltinTools() })
+	return builtinToolsMap
+}
+
+func buildBuiltinTools() map[string]toolHandler {
+	m := map[string]toolHandler{}
+	registerBuiltin(m, []string{"read", "read_file"}, func(ctx context.Context, call ToolCall, _ toolExecOpts, workDir string, wrapped ConfirmFunc, _ func(string), opts []toolExecOpt) (string, error) {
+		return withFileToolTimeout(ctx, call.Name, func(_ context.Context) (string, error) {
+			return execRead(call, wrapped, workDir, opts...)
+		})
+	})
+	registerBuiltin(m, []string{"write"}, func(ctx context.Context, call ToolCall, o toolExecOpts, workDir string, wrapped ConfirmFunc, _ func(string), _ []toolExecOpt) (string, error) {
+		return withFileToolTimeout(ctx, call.Name, func(_ context.Context) (string, error) {
+			return execWrite(call, wrapped, workDir, execOptionsFrom(o)...)
+		})
+	})
+	registerBuiltin(m, []string{"write_file"}, func(ctx context.Context, call ToolCall, o toolExecOpts, workDir string, wrapped ConfirmFunc, _ func(string), _ []toolExecOpt) (string, error) {
+		return withFileToolTimeout(ctx, call.Name, func(_ context.Context) (string, error) {
+			return execWriteFileCompat(call, wrapped, workDir, execOptionsFrom(o)...)
+		})
+	})
+	registerBuiltin(m, []string{"edit"}, func(ctx context.Context, call ToolCall, o toolExecOpts, workDir string, wrapped ConfirmFunc, _ func(string), _ []toolExecOpt) (string, error) {
+		return withFileToolTimeout(ctx, call.Name, func(_ context.Context) (string, error) {
+			return execEdit(call, wrapped, workDir, execOptionsFrom(o)...)
+		})
+	})
+	registerBuiltin(m, []string{"bash", "run_command"}, func(_ context.Context, call ToolCall, _ toolExecOpts, workDir string, wrapped ConfirmFunc, progress func(string), opts []toolExecOpt) (string, error) {
+		return execBashWithProgress(call, wrapped, workDir, progress, opts...)
+	})
+	registerBuiltin(m, []string{"powershell", "pwsh"}, func(_ context.Context, call ToolCall, _ toolExecOpts, workDir string, wrapped ConfirmFunc, progress func(string), opts []toolExecOpt) (string, error) {
+		return execPowershellWithProgress(call, wrapped, workDir, progress, opts...)
+	})
+	registerBuiltin(m, []string{"ls", "list_dir"}, func(ctx context.Context, call ToolCall, _ toolExecOpts, workDir string, wrapped ConfirmFunc, _ func(string), _ []toolExecOpt) (string, error) {
+		return withFileToolTimeout(ctx, call.Name, func(_ context.Context) (string, error) {
+			return execLs(call, wrapped, workDir)
+		})
+	})
+	registerBuiltin(m, []string{"grep"}, func(ctx context.Context, call ToolCall, _ toolExecOpts, workDir string, wrapped ConfirmFunc, _ func(string), _ []toolExecOpt) (string, error) {
+		return withFileToolTimeout(ctx, call.Name, func(_ context.Context) (string, error) {
+			return execGrep(call, wrapped, workDir)
+		})
+	})
+	registerBuiltin(m, []string{"find"}, func(ctx context.Context, call ToolCall, _ toolExecOpts, workDir string, wrapped ConfirmFunc, _ func(string), _ []toolExecOpt) (string, error) {
+		return withFileToolTimeout(ctx, call.Name, func(_ context.Context) (string, error) {
+			return execFind(call, wrapped, workDir)
+		})
+	})
+	registerBuiltin(m, []string{"question", "ask_user"}, func(ctx context.Context, call ToolCall, o toolExecOpts, _ string, _ ConfirmFunc, _ func(string), _ []toolExecOpt) (string, error) {
+		return execQuestion(ctx, call, o.sessionID, o.questions)
+	})
+	registerBuiltin(m, []string{"spawn_agent"}, func(ctx context.Context, call ToolCall, o toolExecOpts, _ string, _ ConfirmFunc, _ func(string), _ []toolExecOpt) (string, error) {
+		return execSpawnAgent(ctx, call, o)
+	})
+	registerBuiltin(m, []string{"agent_status"}, func(ctx context.Context, call ToolCall, o toolExecOpts, _ string, _ ConfirmFunc, _ func(string), _ []toolExecOpt) (string, error) {
+		return execAgentStatus(ctx, call, o)
+	})
+	registerBuiltin(m, []string{"agent_result"}, func(ctx context.Context, call ToolCall, o toolExecOpts, _ string, _ ConfirmFunc, _ func(string), _ []toolExecOpt) (string, error) {
+		return execAgentResult(ctx, call, o)
+	})
+	registerBuiltin(m, []string{"team_create"}, func(ctx context.Context, call ToolCall, o toolExecOpts, _ string, _ ConfirmFunc, _ func(string), _ []toolExecOpt) (string, error) {
+		return execTeamCreate(ctx, call, o)
+	})
+	registerBuiltin(m, []string{"team_status"}, func(ctx context.Context, call ToolCall, o toolExecOpts, _ string, _ ConfirmFunc, _ func(string), _ []toolExecOpt) (string, error) {
+		return execTeamStatus(ctx, call, o)
+	})
+	registerBuiltin(m, []string{"team_results"}, func(ctx context.Context, call ToolCall, o toolExecOpts, _ string, _ ConfirmFunc, _ func(string), _ []toolExecOpt) (string, error) {
+		return execTeamResults(ctx, call, o)
+	})
+	registerBuiltin(m, []string{"team_cancel"}, func(ctx context.Context, call ToolCall, o toolExecOpts, _ string, _ ConfirmFunc, _ func(string), _ []toolExecOpt) (string, error) {
+		return execTeamCancel(ctx, call, o)
+	})
+	registerBuiltin(m, []string{"schedule_create"}, func(ctx context.Context, call ToolCall, o toolExecOpts, _ string, _ ConfirmFunc, _ func(string), _ []toolExecOpt) (string, error) {
+		return execScheduleCreate(ctx, call, o)
+	})
+	registerBuiltin(m, []string{"schedule_list"}, func(ctx context.Context, call ToolCall, o toolExecOpts, _ string, _ ConfirmFunc, _ func(string), _ []toolExecOpt) (string, error) {
+		return execScheduleList(ctx, call, o)
+	})
+	registerBuiltin(m, []string{"schedule_cancel"}, func(ctx context.Context, call ToolCall, o toolExecOpts, _ string, _ ConfirmFunc, _ func(string), _ []toolExecOpt) (string, error) {
+		return execScheduleCancel(ctx, call, o)
+	})
+	registerBuiltin(m, []string{"schedule_resume"}, func(ctx context.Context, call ToolCall, o toolExecOpts, _ string, _ ConfirmFunc, _ func(string), _ []toolExecOpt) (string, error) {
+		return execScheduleResume(ctx, call, o)
+	})
+	registerBuiltin(m, []string{"schedule_delete"}, func(ctx context.Context, call ToolCall, o toolExecOpts, _ string, _ ConfirmFunc, _ func(string), _ []toolExecOpt) (string, error) {
+		return execScheduleDelete(ctx, call, o)
+	})
+	registerBuiltin(m, []string{"codemode"}, func(ctx context.Context, call ToolCall, o toolExecOpts, workDir string, _ ConfirmFunc, _ func(string), _ []toolExecOpt) (string, error) {
+		return execCodemode(ctx, call, o, workDir)
+	})
+	registerBuiltin(m, []string{"exit_plan_mode"}, func(ctx context.Context, call ToolCall, o toolExecOpts, _ string, _ ConfirmFunc, _ func(string), _ []toolExecOpt) (string, error) {
+		return execExitPlanMode(ctx, o.sessionID, o.store, o.planReviews, call)
+	})
+	registerBuiltin(m, []string{"todo", "todo_write"}, func(ctx context.Context, call ToolCall, o toolExecOpts, _ string, _ ConfirmFunc, _ func(string), _ []toolExecOpt) (string, error) {
+		return execTodo(ctx, call, o.sessionID, o.store)
+	})
+	registerBuiltin(m, []string{"create_goal", "get_goal", "update_goal"}, func(ctx context.Context, call ToolCall, o toolExecOpts, _ string, _ ConfirmFunc, _ func(string), _ []toolExecOpt) (string, error) {
+		return execGoalTool(ctx, call, o)
+	})
+	registerBuiltin(m, []string{"create_worktree"}, func(ctx context.Context, call ToolCall, o toolExecOpts, workDir string, _ ConfirmFunc, _ func(string), _ []toolExecOpt) (string, error) {
+		return execCreateWorktree(ctx, call, o, workDir)
+	})
+	registerBuiltin(m, []string{"present"}, func(_ context.Context, call ToolCall, o toolExecOpts, workDir string, _ ConfirmFunc, _ func(string), _ []toolExecOpt) (string, error) {
+		return execPresent(call, o, workDir)
+	})
+	return m
+}
+
 // executeToolCtx 是实际分派；各 exec* 通过闭包把 ctx 透传给确认门禁，
 // 保持它们原有的 ConfirmFunc 签名不变（测试与独立调用不受影响）。
 func executeToolCtx(ctx context.Context, call ToolCall, confirm ConfirmFuncCtx, workDir string, progress func(string), opts ...toolExecOpt) (string, error) {
@@ -364,115 +544,30 @@ func executeToolCtx(ctx context.Context, call ToolCall, confirm ConfirmFuncCtx, 
 		}
 	}
 	// P5-2：MCP 工具（`<server>_<tool>`）优先路由到 MCP 源；内置工具名不会命中 Resolve。
-	if src := GetMCPSource(); src != nil {
+	// Phase 6：源经工具链注入（o.mcpSource），不再读 GetMCPSource 全局旁路。
+	if src := o.mcpSource; src != nil {
 		if server, tool, ok := src.Resolve(call.Name); ok {
 			return execMCP(ctx, call, wrapped, src, server, tool)
 		}
 	}
-	switch call.Name {
-	case "read", "read_file":
-		return withFileToolTimeout(ctx, call.Name, func(_ context.Context) (string, error) {
-			return execRead(call, wrapped, workDir, opts...)
-		})
-	case "write":
-		return withFileToolTimeout(ctx, call.Name, func(_ context.Context) (string, error) {
-			return execWrite(call, wrapped, workDir, execOptionsFrom(o)...)
-		})
-	case "write_file":
-		return withFileToolTimeout(ctx, call.Name, func(_ context.Context) (string, error) {
-			return execWriteFileCompat(call, wrapped, workDir, execOptionsFrom(o)...)
-		})
-	case "edit":
-		return withFileToolTimeout(ctx, call.Name, func(_ context.Context) (string, error) {
-			return execEdit(call, wrapped, workDir, execOptionsFrom(o)...)
-		})
-	case "bash", "run_command":
-		return execBashWithProgress(call, wrapped, workDir, progress, opts...)
-	case "powershell", "pwsh":
-		return execPowershellWithProgress(call, wrapped, workDir, progress, opts...)
-	case "ls", "list_dir":
-		return withFileToolTimeout(ctx, call.Name, func(_ context.Context) (string, error) {
-			return execLs(call, wrapped, workDir)
-		})
-	case "grep":
-		return withFileToolTimeout(ctx, call.Name, func(_ context.Context) (string, error) {
-			return execGrep(call, wrapped, workDir)
-		})
-	case "find":
-		return withFileToolTimeout(ctx, call.Name, func(_ context.Context) (string, error) {
-			return execFind(call, wrapped, workDir)
-		})
-	case "question", "ask_user":
-		// A1：模型主动向用户提问，用户的回答作为工具结果继续本轮。
-		// 不走权限规则表（问用户不是危险操作）；计入确认队列由前端串行。
-		return execQuestion(ctx, call, o.sessionID)
-	case "spawn_agent":
-		return execSpawnAgent(ctx, call, o)
-	case "agent_status":
-		return execAgentStatus(ctx, call, o)
-	case "agent_result":
-		return execAgentResult(ctx, call, o)
-	case "team_create":
-		return execTeamCreate(ctx, call, o)
-	case "team_status":
-		return execTeamStatus(ctx, call, o)
-	case "team_results":
-		return execTeamResults(ctx, call, o)
-	case "team_cancel":
-		return execTeamCancel(ctx, call, o)
-	case "schedule_create":
-		return execScheduleCreate(ctx, call, o)
-	case "schedule_list":
-		return execScheduleList(ctx, call, o)
-	case "schedule_cancel":
-		return execScheduleCancel(ctx, call, o)
-	case "schedule_resume":
-		return execScheduleResume(ctx, call, o)
-	case "schedule_delete":
-		return execScheduleDelete(ctx, call, o)
-	case "codemode":
-		// B1：Code Mode——脚本在沙箱里执行，内部工具调用走既有门禁。
-		// workDir 必须显式透传（审计 A4）：否则内部调用以空 workDir 走
-		// checkToolPath 的旧路径——绝对路径任意可达、相对路径落进程 cwd，
-		// workspace/worktree containment 双双失效。
-		return execCodemode(ctx, call, o, workDir)
-	case "exit_plan_mode":
-		// A6：计划模式专属工具——提交计划供用户审阅。
-		return execExitPlanMode(ctx, o.sessionID, o.store, call)
-	case "todo", "todo_write":
-		// A5：模型维护任务清单（每会话一份、整体覆盖）。
-		// 不走权限规则表（清单是模型自身状态，非危险操作）。
-		return execTodo(ctx, call, o.sessionID, o.store)
-	case "create_goal", "get_goal", "update_goal":
-		// D1：目标驱动多轮（对齐 DSH tool-goal）。目标持久化在 session_goals 表；
-		// armed（自动续跑许可）由 create_goal 成功时设置。
-		// 不走权限规则表（目标/轮次是模型自身状态，非危险操作）。
-		return execGoalTool(ctx, call, o)
-	case "create_worktree":
-		// D5：模型创建并进入 worktree（对齐 DSH experimental-tool-worktree）。
-		// 语义等价：本项目 worktree 绑定在会话上，创建后 resolveWorkRoot
-		// 自动切换工作根。走 bash 同款权限（工作树操作是有副作用的 git 操作）。
-		return execCreateWorktree(ctx, call, o, workDir)
-	case "present":
-		// D7：交付物声明（对齐 DSH tool-present）。不走权限规则表——
-		// present 只记录路径不产生副作用（文件已在盘上）。
-		return execPresent(call, o, workDir)
-	default:
-		out, err := "", fmt.Errorf("未知工具: %s", call.Name)
-		// P1：tools/post-execute 瀑布——插件可改写工具结果（含未知工具错误，
-		// 与 DSH 的 post-execute 语义一致：只变换结果，不改变成功/失败）。
-		// fail-open 同上。
-		if exec, herr := getDshPluginHost(ctx); herr == nil {
-			if res, werr := exec.RunWaterfall(ctx, "tools/post-execute", map[string]any{
-				"tool": call.Name, "arguments": call.Arguments, "result": out, "error": errorText(err),
-			}); werr == nil && res.Modified {
-				if text, ok := res.Payload["result"].(string); ok {
-					return text, err
-				}
+	if h, ok := getBuiltinTools()[call.Name]; ok {
+		return h(ctx, call, o, workDir, wrapped, progress, opts)
+	}
+	out, err := "", fmt.Errorf("未知工具: %s", call.Name)
+	// P1：tools/post-execute 瀑布——插件可改写工具结果（含未知工具错误，
+	// 与 DSH 的 post-execute 语义一致：只变换结果，不改变成功/失败）。
+	// fail-open 同上。
+	if exec, herr := getDshPluginHost(ctx); herr == nil {
+		if res, werr := exec.RunWaterfall(ctx, "tools/post-execute", map[string]any{
+			"tool": call.Name, "arguments": call.Arguments, "result": out, "error": errorText(err),
+		}); werr == nil && res.Modified {
+			if text, ok := res.Payload["result"].(string); ok {
+				return text, err
 			}
 		}
-		return out, err
 	}
+	return out, err
+
 }
 
 // errorText nil 安全的错误文本化。
@@ -727,23 +822,79 @@ type toolConfirmRequest struct {
 	Tool      string `json:"tool"`
 	Detail    string `json:"detail"`
 	SessionID string `json:"sessionID,omitempty"`
-	Action    string `json:"action"`    // 归一化动作（read/edit/shell/...）
-	Resource  string `json:"resource"`  // 归一化资源（路径/命令/pattern）
+	Action    string `json:"action"`   // 归一化动作（read/edit/shell/...）
+	Resource  string `json:"resource"` // 归一化资源（路径/命令/pattern）
 }
 
-// toolConfirmRegistry 待确认的工具调用（请求 ID → 结果 channel）。
+// toolConfirmTable 待确认的工具调用（请求 ID → 结果 channel）。
+// Phase 6 收编单例：可注册进 AppContext，经 confirmFuncCtx 注入，取代全局旁路。
 // 前端收到 tool:confirm 事件后调用 RespondToolConfirmChoice 回填结果。
 // P3-1：channel 从 bool 升级为 string（"once"|"always"|"reject"）。
-var toolConfirmRegistry struct {
+type toolConfirmTable struct {
 	mu      sync.Mutex
 	pending map[string]chan string
+}
+
+// toolConfirmRegistry 全局默认实例（作为 AppContext 注册的默认值；测试用）。
+var toolConfirmRegistry = &toolConfirmTable{}
+
+// register 登记一个待确认请求。
+func (t *toolConfirmTable) register(id string, ch chan string) {
+	t.mu.Lock()
+	if t.pending == nil {
+		t.pending = map[string]chan string{}
+	}
+	t.pending[id] = ch
+	t.mu.Unlock()
+}
+
+// delete 撤销一个待确认请求。
+func (t *toolConfirmTable) delete(id string) {
+	t.mu.Lock()
+	delete(t.pending, id)
+	t.mu.Unlock()
+}
+
+// respond 回填审批结果（无对应请求时忽略）。
+func (t *toolConfirmTable) respond(id, choice string) {
+	t.mu.Lock()
+	ch := t.pending[id]
+	if ch != nil {
+		delete(t.pending, id)
+	}
+	t.mu.Unlock()
+	if ch != nil {
+		select {
+		case ch <- choice:
+		default:
+		}
+	}
+}
+
+// clearAll 清空全部待确认（连带拒绝语义）。
+func (t *toolConfirmTable) clearAll() {
+	t.mu.Lock()
+	for id := range t.pending {
+		ch := t.pending[id]
+		delete(t.pending, id)
+		if ch != nil {
+			select {
+			case ch <- "reject":
+			default:
+			}
+		}
+	}
+	t.mu.Unlock()
 }
 
 // requestToolConfirmCtx 询问前端是否批准工具执行（可取消版本）。
 // 取消来源：ctx.Done()（StopChat / 应用关闭）、60s 超时、未注册 UI。
 // 返回值："once"（仅本次允许）/"always"（总是允许）/"reject"（拒绝），
 // 超时/取消/无 UI 一律返回 "reject"（fail closed）。
-func requestToolConfirmCtx(ctx context.Context, tool, detail, sessionID, action, resource string) string {
+func requestToolConfirmCtx(ctx context.Context, confirms *toolConfirmTable, tool, detail, sessionID, action, resource string) string {
+	if confirms == nil {
+		confirms = toolConfirmRegistry
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -755,18 +906,9 @@ func requestToolConfirmCtx(ctx context.Context, tool, detail, sessionID, action,
 		return "reject"
 	}
 	ch := make(chan string, 1)
-	toolConfirmRegistry.mu.Lock()
-	if toolConfirmRegistry.pending == nil {
-		toolConfirmRegistry.pending = map[string]chan string{}
-	}
-	toolConfirmRegistry.pending[id] = ch
-	toolConfirmRegistry.mu.Unlock()
+	confirms.register(id, ch)
 	// 无论从哪条路径返回，都撤销登记（防止 UI 迟到的答复写入已废弃 channel）。
-	defer func() {
-		toolConfirmRegistry.mu.Lock()
-		delete(toolConfirmRegistry.pending, id)
-		toolConfirmRegistry.mu.Unlock()
-	}()
+	defer confirms.delete(id)
 
 	app := application.Get()
 	if app == nil {
@@ -796,7 +938,7 @@ func requestToolConfirmCtx(ctx context.Context, tool, detail, sessionID, action,
 // confirmFuncCtx 负责（本兼容入口不写规则表）。
 // 旧实现把 `== "once"` 之外的情况（含 "always"）再弹一次框，是明确的逻辑缺陷。
 func requestToolConfirm(tool, detail string) bool {
-	choice := requestToolConfirmCtx(context.Background(), tool, detail, "", "", "")
+	choice := requestToolConfirmCtx(context.Background(), toolConfirmRegistry, tool, detail, "", "", "")
 	return choice == "once" || choice == "always"
 }
 
@@ -808,32 +950,10 @@ func (c *ChatService) RespondToolConfirmChoice(id, choice string) {
 	default:
 		choice = "reject"
 	}
-	toolConfirmRegistry.mu.Lock()
-	ch := toolConfirmRegistry.pending[id]
-	if ch != nil {
-		delete(toolConfirmRegistry.pending, id)
-	}
-	toolConfirmRegistry.mu.Unlock()
-	if ch != nil {
-		select {
-		case ch <- choice:
-		default:
-		}
-	}
+	c.toolConfirms().respond(id, choice)
 }
 
-// respondToolConfirmChoice 内部回填。
+// respondToolConfirmChoice 内部回填（全局回退，测试用）。
 func respondToolConfirmChoice(id, choice string) {
-	toolConfirmRegistry.mu.Lock()
-	ch := toolConfirmRegistry.pending[id]
-	if ch != nil {
-		delete(toolConfirmRegistry.pending, id)
-	}
-	toolConfirmRegistry.mu.Unlock()
-	if ch != nil {
-		select {
-		case ch <- choice:
-		default:
-		}
-	}
+	toolConfirmRegistry.respond(id, choice)
 }

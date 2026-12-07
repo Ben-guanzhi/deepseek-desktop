@@ -27,12 +27,49 @@ import (
 	"github.com/wailsapp/wails/v3/pkg/application"
 )
 
-// questionRegistry 待回答的提问（请求 ID → 答案 channel）。
-// 与 toolConfirmRegistry 结构相同但独立——两者的回填 API 不同
+// questionTable 待回答的提问（请求 ID → 答案 channel）。
+// Phase 6 收编单例：可注册进 AppContext，经工具链透传，取代全局旁路。
+// 与 toolConfirmTable 结构相同但独立——两者的回填 API 不同
 // （choice 串 vs 自由文本），共用会让回填语义纠缠。
-var questionRegistry struct {
+type questionTable struct {
 	mu      sync.Mutex
 	pending map[string]chan string
+}
+
+// questionRegistry 全局默认实例（作为 AppContext 注册的默认值；测试用）。
+var questionRegistry = &questionTable{}
+
+// register 登记一个待回答提问。
+func (t *questionTable) register(id string, ch chan string) {
+	t.mu.Lock()
+	if t.pending == nil {
+		t.pending = map[string]chan string{}
+	}
+	t.pending[id] = ch
+	t.mu.Unlock()
+}
+
+// delete 撤销一个待回答提问。
+func (t *questionTable) delete(id string) {
+	t.mu.Lock()
+	delete(t.pending, id)
+	t.mu.Unlock()
+}
+
+// respond 回填用户回答（无对应提问时忽略）。
+func (t *questionTable) respond(id, answer string) {
+	t.mu.Lock()
+	ch := t.pending[id]
+	if ch != nil {
+		delete(t.pending, id)
+	}
+	t.mu.Unlock()
+	if ch != nil {
+		select {
+		case ch <- answer:
+		default:
+		}
+	}
 }
 
 // questionRequest 提问负载（question:ask 事件）。
@@ -52,7 +89,10 @@ type questionAnswer struct {
 
 // askQuestionCtx 发起提问并等待用户回答。
 // 返回：用户的回答文本；超时/取消/无 UI 返回降级说明（含原因），绝不返回空串。
-func askQuestionCtx(ctx context.Context, sessionID, question string, choices []string, timeoutSec int) string {
+func askQuestionCtx(ctx context.Context, questions *questionTable, sessionID, question string, choices []string, timeoutSec int) string {
+	if questions == nil {
+		questions = questionRegistry
+	}
 	if strings.TrimSpace(question) == "" {
 		return "错误：问题内容为空，无法向用户提问。"
 	}
@@ -71,17 +111,8 @@ func askQuestionCtx(ctx context.Context, sessionID, question string, choices []s
 		return "错误：无法生成提问标识。"
 	}
 	ch := make(chan string, 1)
-	questionRegistry.mu.Lock()
-	if questionRegistry.pending == nil {
-		questionRegistry.pending = map[string]chan string{}
-	}
-	questionRegistry.pending[id] = ch
-	questionRegistry.mu.Unlock()
-	defer func() {
-		questionRegistry.mu.Lock()
-		delete(questionRegistry.pending, id)
-		questionRegistry.mu.Unlock()
-	}()
+	questions.register(id, ch)
+	defer questions.delete(id)
 
 	app := application.Get()
 	if app == nil {
@@ -114,24 +145,13 @@ func askQuestionCtx(ctx context.Context, sessionID, question string, choices []s
 
 // RespondQuestionAnswer 前端回填用户回答（Wails 绑定）。
 func (c *ChatService) RespondQuestionAnswer(id, answer string) {
-	questionRegistry.mu.Lock()
-	ch := questionRegistry.pending[id]
-	if ch != nil {
-		delete(questionRegistry.pending, id)
-	}
-	questionRegistry.mu.Unlock()
-	if ch != nil {
-		select {
-		case ch <- answer:
-		default:
-		}
-	}
+	c.questions().respond(id, answer)
 }
 
 // execQuestion question 工具的执行体。
 // 参数：question（必需）、choices（可选，选择题）、timeout（可选，秒；-1 = 不限）。
 // workDir 参数未用：question 不触文件系统——签名与其它 exec* 对齐以复用分派。
-func execQuestion(ctx context.Context, call ToolCall, sessionID string) (string, error) {
+func execQuestion(ctx context.Context, call ToolCall, sessionID string, questions *questionTable) (string, error) {
 	question := argString(call.Arguments, "question")
 	// choices 支持 ["A", "B"] 与 "A | B"（模型偶尔给字符串）
 	var choices []string
@@ -147,7 +167,7 @@ func execQuestion(ctx context.Context, call ToolCall, sessionID string) (string,
 		}
 	}
 	timeout := int(argInt(call.Arguments, "timeout"))
-	answer := askQuestionCtx(ctx, sessionID, question, choices, timeout)
+	answer := askQuestionCtx(ctx, questions, sessionID, question, choices, timeout)
 	// 结果带前缀标记，便于模型区分「用户的选择」与「系统降级说明」
 	if strings.HasPrefix(answer, "用户回答：") {
 		if len(choices) > 0 {

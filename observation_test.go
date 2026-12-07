@@ -132,7 +132,7 @@ func TestObservationEditGuard(t *testing.T) {
 
 	// 未读就 edit → 拒绝
 	out := runGuardToolIn(t, sid, dir, "edit", map[string]any{
-		"path": "code.go",
+		"path":  "code.go",
 		"edits": []any{map[string]any{"oldText": "var a = 1", "newText": "var a = 2"}},
 	})
 	if !strings.Contains(out, "FS_NOT_OBSERVED") {
@@ -141,7 +141,7 @@ func TestObservationEditGuard(t *testing.T) {
 	// read 后 edit 放行
 	runGuardToolIn(t, sid, dir, "read", map[string]any{"path": "code.go"})
 	out = runGuardToolIn(t, sid, dir, "edit", map[string]any{
-		"path": "code.go",
+		"path":  "code.go",
 		"edits": []any{map[string]any{"oldText": "var a = 1", "newText": "var a = 2"}},
 	})
 	if !strings.Contains(out, "Successfully") {
@@ -149,7 +149,7 @@ func TestObservationEditGuard(t *testing.T) {
 	}
 	// edit 成功刷新观察 → 第二次 edit 无需重读
 	out = runGuardToolIn(t, sid, dir, "edit", map[string]any{
-		"path": "code.go",
+		"path":  "code.go",
 		"edits": []any{map[string]any{"oldText": "var a = 2", "newText": "var a = 3"}},
 	})
 	if !strings.Contains(out, "Successfully") {

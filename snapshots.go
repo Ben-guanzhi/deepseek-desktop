@@ -904,8 +904,10 @@ func (c *ChatService) RedoLastUndo(sessionID string) (RedoResult, error) {
 	})
 	return result, err
 }
+
 //   - existed=false：删除（不存在也算成功）
 //   - existed=true：写回内容（自动建父目录，尽力保留权限）
+//
 // restoreFile 把文件还原到指定状态。
 //   - existed=false：删除（不存在也算成功）
 //   - existed=true：写回内容（自动建父目录，尽力保留权限）

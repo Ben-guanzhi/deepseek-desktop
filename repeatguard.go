@@ -47,20 +47,20 @@ func toolCallKey(name string, args map[string]any) string {
 	return hex.EncodeToString(sum[:8])
 }
 
-// recordToolCall 记录一次调用并返回是否应注入提醒。
+// record 记录一次调用并返回是否应注入提醒（表方法，Phase 6 收编单例）。
 // 返回 (shouldRemind, count)——count 是窗口内的同键次数。
-func recordToolCall(sessionID, key string) (bool, int) {
+func (r *repeatReminder) record(sessionID, key string) (bool, int) {
 	if sessionID == "" {
 		return false, 0
 	}
-	repeatTracker.mu.Lock()
-	defer repeatTracker.mu.Unlock()
-	seq := repeatTracker.m[sessionID]
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	seq := r.m[sessionID]
 	seq = append(seq, key)
 	if len(seq) > repeatWindow {
 		seq = seq[len(seq)-repeatWindow:]
 	}
-	repeatTracker.m[sessionID] = seq
+	r.m[sessionID] = seq
 	count := 0
 	for _, k := range seq {
 		if k == key {
@@ -77,14 +77,32 @@ func recordToolCall(sessionID, key string) (bool, int) {
 	return false, count
 }
 
-// clearRepeatTracker 会话结束时清理（防 map 膨胀）。
-func clearRepeatTracker(sessionID string) {
+// clear 会话结束时清理（防 map 膨胀）。
+func (r *repeatReminder) clear(sessionID string) {
 	if sessionID == "" {
 		return
 	}
-	repeatTracker.mu.Lock()
-	delete(repeatTracker.m, sessionID)
-	repeatTracker.mu.Unlock()
+	r.mu.Lock()
+	delete(r.m, sessionID)
+	r.mu.Unlock()
+}
+
+// recordToolCall 记录一次调用（全局回退，测试用）。
+func recordToolCall(sessionID, key string) (bool, int) {
+	return repeatTracker.record(sessionID, key)
+}
+
+// clearRepeatTracker 会话结束时清理（全局回退，测试用）。
+func clearRepeatTracker(sessionID string) {
+	repeatTracker.clear(sessionID)
+}
+
+// repeatFor 从工具执行选项解析重复调用劝导表；未注入时回退到全局默认实例。
+func repeatFor(o toolExecOpts) *repeatReminder {
+	if o.repeat != nil {
+		return o.repeat
+	}
+	return repeatTracker
 }
 
 // repeatAdviceText 生成提醒文本（注入工具结果前缀）。

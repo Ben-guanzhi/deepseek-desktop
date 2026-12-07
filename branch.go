@@ -31,7 +31,7 @@ type BranchNode struct {
 	ParentUID string `json:"parentUid"`
 	Role      string `json:"role"`
 	// Headline 内容首行摘要（UI 展示用，避免把整段对话塞进树里）。
-	Headline string `json:"headline"`
+	Headline  string `json:"headline"`
 	CreatedAt int64  `json:"createdAt"`
 	// Depth 相对树根的深度（0 = 根）。
 	Depth int `json:"depth"`

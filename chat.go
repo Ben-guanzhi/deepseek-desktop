@@ -1,13 +1,11 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"math/rand"
 	"net"
@@ -132,8 +130,8 @@ type ChatService struct {
 	// lastUsage 每会话最后一次请求的 token 计量（P0-4）。
 	// 事件派发是异步的，而前端在 StreamChat 返回后立刻落盘；为避免竞态丢数据，
 	// 这里同步缓存，前端通过 GetLastUsage 主动拉取（不依赖事件时序）。
-	usageMu    sync.Mutex
-	lastUsage  map[string]*usageInfo
+	usageMu   sync.Mutex
+	lastUsage map[string]*usageInfo
 
 	// goalArmed 自动续跑许可（D1，审计对齐 DSH goal-round-driver 的 process-local
 	// armed 标志）：目标状态本身持久化（session_goals 表），但「要不要自动续跑」
@@ -141,6 +139,14 @@ type ChatService struct {
 	// 由 goalRoundMu 保护。
 	goalRoundMu sync.Mutex
 	goalArmed   map[string]bool
+
+	// core Agent Core 组合根（蓝图 Phase 1）：把存储/工具/模型/权限/事件/资源
+	// 收拢为接口，供 Phase 2–7 的调用方迁移。构造时由现有实现接线，行为不变。
+	core *AgentCore
+
+	// ext Extension Host（蓝图 Phase 5）：统一进程内钩子、外部插件、MCP 三类扩展
+	// 的拦截分发与生命周期。
+	ext *ExtensionHost
 }
 
 // NewChatService 创建服务：声明对 "settings" / "sessionStore" 的依赖，通过上下文解析。
@@ -168,6 +174,17 @@ func NewChatService(ctx *AppContext) *ChatService {
 		}
 	}
 	SetMCPSource(c.mcp)
+	// Phase 6：mcpSource 收编进 AppContext（key-value 语义），供 GetTyped 业务解析。
+	if ctx != nil {
+		ctx.Set("mcpSource", c.mcp)
+		ctx.Set("mutationQueues", mutationQueues)
+		ctx.Set("goalLifecycles", goalLifecycleRegistry)
+		ctx.Set("repeatTracker", repeatTracker)
+		ctx.Set("planReviews", planReviewRegistry)
+		ctx.Set("toolConfirms", toolConfirmRegistry)
+		ctx.Set("questions", questionRegistry)
+		ctx.Set("subagents", subagentRegistry)
+	}
 	if len(c.mcp.Configs()) > 0 {
 		syncCtx, cancel := context.WithTimeout(context.Background(), mcpInitializeTimeout+time.Second)
 		go func() {
@@ -175,7 +192,125 @@ func NewChatService(ctx *AppContext) *ChatService {
 			cancel()
 		}()
 	}
+	// Phase 1/2：装配 Agent Core 组合根（蓝图 §4）。store 尽力从上下文解析；
+	// 其余组件为现有实现的值适配器。行为不变，供 Phase 2–7 调用方迁移。
+	var storeIface SessionStoreIface
+	if c.ctx != nil {
+		if st, serr := c.sessionStore(); serr == nil {
+			storeIface = st
+		}
+	}
+	c.core = NewAgentCore(storeIface, builtinToolRegistry{}, sseModelProvider{}, c.perms, wailsEventBus{}, defaultResourceLoader{})
+	// Phase 5：装配 Extension Host，统一进程内钩子、外部插件、MCP 三类扩展。
+	c.ext = NewExtensionHost()
+	c.ext.Register(&hookExtension{r: c.hooks})
+	c.ext.Register(&pluginExtension{r: c.plugins})
+	c.ext.Register(&mcpExtension{r: c.mcp})
 	return c
+}
+
+// Core 返回本服务的 Agent Core 组合根（蓝图 Phase 1 装配结果）。
+func (c *ChatService) Core() *AgentCore {
+	return c.core
+}
+
+// mcpSource 解析 MCP 工具源（Phase 6：优先经 AppContext 的 GetTyped 业务解析，
+// 未注册时回退到服务持有的注册表）。这是 GetTyped 的真实业务调用方。
+func (c *ChatService) mcpSource() MCPToolSource {
+	if c.ctx != nil {
+		if src, ok := GetTyped[MCPToolSource](c.ctx, "mcpSource"); ok && src != nil {
+			return src
+		}
+	}
+	return c.mcp
+}
+
+// mutationQueues 解析每文件 mutation queue 表（Phase 6：经 AppContext 的 GetTyped
+// 业务解析；未注册时回退到全局默认实例）。这是 GetTyped 的真实业务调用方。
+func (c *ChatService) mutationQueues() *mutationQueueTable {
+	if c.ctx != nil {
+		if q, ok := GetTyped[*mutationQueueTable](c.ctx, "mutationQueues"); ok && q != nil {
+			return q
+		}
+	}
+	return mutationQueues
+}
+
+// goalLifecycles 解析 goal 工具生命周期表（Phase 6：经 AppContext 的 GetTyped 业务解析；
+// 未注册时回退到全局默认实例）。这是 GetTyped 的真实业务调用方。
+func (c *ChatService) goalLifecycles() *goalLifecycleTable {
+	if c.ctx != nil {
+		if t, ok := GetTyped[*goalLifecycleTable](c.ctx, "goalLifecycles"); ok && t != nil {
+			return t
+		}
+	}
+	return goalLifecycleRegistry
+}
+
+// repeatTracker 解析重复调用劝导表（Phase 6：经 AppContext 的 GetTyped 业务解析；
+// 未注册时回退到全局默认实例）。这是 GetTyped 的真实业务调用方。
+func (c *ChatService) repeatTracker() *repeatReminder {
+	if c.ctx != nil {
+		if r, ok := GetTyped[*repeatReminder](c.ctx, "repeatTracker"); ok && r != nil {
+			return r
+		}
+	}
+	return repeatTracker
+}
+
+// planReviews 解析计划审阅注册表（Phase 6：经 AppContext 的 GetTyped 业务解析；
+// 未注册时回退到全局默认实例）。这是 GetTyped 的真实业务调用方。
+func (c *ChatService) planReviews() *planReviewTable {
+	if c.ctx != nil {
+		if t, ok := GetTyped[*planReviewTable](c.ctx, "planReviews"); ok && t != nil {
+			return t
+		}
+	}
+	return planReviewRegistry
+}
+
+// toolConfirms 解析工具确认注册表（Phase 6：经 AppContext 的 GetTyped 业务解析；
+// 未注册时回退到全局默认实例）。这是 GetTyped 的真实业务调用方。
+func (c *ChatService) toolConfirms() *toolConfirmTable {
+	if c.ctx != nil {
+		if t, ok := GetTyped[*toolConfirmTable](c.ctx, "toolConfirms"); ok && t != nil {
+			return t
+		}
+	}
+	return toolConfirmRegistry
+}
+
+// questions 解析提问注册表（Phase 6：经 AppContext 的 GetTyped 业务解析；
+// 未注册时回退到全局默认实例）。这是 GetTyped 的真实业务调用方。
+func (c *ChatService) questions() *questionTable {
+	if c.ctx != nil {
+		if t, ok := GetTyped[*questionTable](c.ctx, "questions"); ok && t != nil {
+			return t
+		}
+	}
+	return questionRegistry
+}
+
+// scheduler 解析定时任务调度器（Phase 6：经 AppContext 的 GetTyped 业务解析；
+// 未注册时回退到全局默认实例）。这是 GetTyped 的真实业务调用方。
+func (c *ChatService) scheduler() *Scheduler {
+	if c.ctx != nil {
+		if s, ok := GetTyped[*Scheduler](c.ctx, "scheduler"); ok && s != nil {
+			return s
+		}
+	}
+	return scheduler
+}
+
+// subagents 解析子代理运行时注册表（Phase 6：经 AppContext 的 GetTyped 业务解析；
+// 未注册时回退到全局默认实例）。这是 GetTyped 的真实业务调用方。
+func (c *ChatService) subagents() *subagentRegistryTable {
+	if c.ctx != nil {
+		if t, ok := GetTyped[*subagentRegistryTable](c.ctx, "subagents"); ok && t != nil {
+			return t
+		}
+	}
+	return subagentRegistry
 }
 
 // recordUsage 同步缓存某会话最后一次 usage（P0-4：避免异步事件与前端落盘竞态）。
@@ -244,74 +379,24 @@ func (c *ChatService) SetHookEnabled(id string, enabled bool) bool {
 	return c.hooks.SetEnabled(id, enabled)
 }
 
-// dispatchHook 分发一个钩子并记录失败日志（不阻断主流程）。
+// dispatchHook 分发一个钩子（Phase 5：经 Extension Host 统一管线）。
+// 顺序固定为内置钩子 → 外部拦截器 → 插件 Block 覆盖一切，失败降级不阻断。
 func (c *ChatService) dispatchHook(ctx context.Context, name HookName, ev *HookEvent) HookOutcome {
 	if c == nil || ev == nil {
 		return HookOutcome{}
 	}
-	// C2：外部插件的分发**不依赖内部钩子是否有注册者**——
-	// 若 hooks.Enabled(name) 为 false 就提前返回，空内部注册表的用户
-	// 的外部插件永远不会被调用（实测抓到）。
-	var out HookOutcome
-	if c.hooks != nil && c.hooks.Enabled(name) {
-		outs, errs := c.hooks.Dispatch(ctx, name, ev)
-		out = outs
-		for _, err := range errs {
-			log.Printf("内部钩子失败（%s，已降级继续）: %v", name, err)
-		}
+	if c.ext == nil {
+		return HookOutcome{}
 	}
-	// 外部插件在同一分发点观察/干预（顺序在内部钩子之后——内部钩子
-	// 是「自己人」先表态，外部插件是扩展点后表态）。失败已降级（记日志），
-	// 不阻断内部钩子的结论：插件不能覆盖内部钩子的 Block（安全闸门最后说话）。
-	if c.plugins != nil {
-		pluginOut := c.dispatchExternalPlugins(ctx, name, ev)
-		if pluginOut.Block {
-			out.Block = true
-			out.Rewrite = "" // Block 优先：改写无意义
-		} else if out.Rewrite == "" && pluginOut.Rewrite != "" {
-			out.Rewrite = pluginOut.Rewrite // 内部钩子未改写时采纳插件的
-		}
-	}
-	return out
+	return c.ext.Dispatch(ctx, name, ev)
 }
 
-// dispatchExternalPlugins 把事件发给所有启用的外部插件。
-// 单插件失败只记日志（degrade-not-block）；任一插件 Block 即整体 Block。
+// dispatchExternalPlugins 兼容入口：直接走插件注册表的统一分发。
 func (c *ChatService) dispatchExternalPlugins(ctx context.Context, name HookName, ev *HookEvent) HookOutcome {
 	if c.plugins == nil {
 		return HookOutcome{}
 	}
-	plugins := c.plugins.enabledFor(name)
-	if len(plugins) == 0 {
-		return HookOutcome{}
-	}
-	wire := hookEventWire{
-		Name:              string(name),
-		SessionID:         ev.SessionID,
-		ToolName:          ev.ToolName,
-		ToolArgs:          ev.ToolArgs,
-		ToolResult:        ev.ToolResult,
-		PromptRole:        ev.PromptRole,
-		PromptContent:     ev.PromptContent,
-		CompactionPrompt:  ev.CompactionPrompt,
-		CompactionSummary: ev.CompactionSummary,
-	}
-	var final HookOutcome
-	for _, p := range plugins {
-		out, err := p.dispatch(ctx, wire)
-		if err != nil {
-			log.Printf("外部插件 %q 处理 %s 失败（已降级继续）: %v", p.cfg.Name, name, err)
-			continue
-		}
-		if out.Block {
-			log.Printf("外部插件 %q 阻止了 %s（tool=%s）", p.cfg.Name, name, ev.ToolName)
-			return HookOutcome{Block: true}
-		}
-		if out.Rewrite != "" {
-			final.Rewrite = out.Rewrite
-		}
-	}
-	return final
+	return c.plugins.dispatch(ctx, name, ev)
 }
 
 // hookDispatcher 返回可直接传给工具循环的钩子分发器（无钩子注册时为 nil）。
@@ -350,6 +435,7 @@ func (c *ChatService) SetExternalPlugins(cfgs []ExternalPluginConfig) error {
 	c.plugins.SetConfigs(cfgs)
 	return nil
 }
+
 // ── MCP local 子集（P5-2）──
 
 // MCPServers 返回当前 MCP 服务器配置（Wails 绑定：设置页展示/编辑）。
@@ -410,9 +496,9 @@ func (c *ChatService) syncMCPAsync(cfgs []MCPServerConfig) {
 
 // WorkspaceTrustStatus 工作区的信任状态查询（Wails 绑定）。
 type WorkspaceTrustStatus struct {
-	Trusted  bool `json:"trusted"`  // 已信任
-	Decided  bool `json:"decided"`  // 用户已做出决策（false = 未决策，UI 应弹框）
-	Dir      string `json:"dir"`
+	Trusted bool   `json:"trusted"` // 已信任
+	Decided bool   `json:"decided"` // 用户已做出决策（false = 未决策，UI 应弹框）
+	Dir     string `json:"dir"`
 }
 
 // WorkspaceTrust 返回目录的信任状态。
@@ -639,7 +725,7 @@ func (c *ChatService) confirmFuncCtx() ConfirmFuncCtx {
 		if err := ctx.Err(); err != nil {
 			return false
 		}
-		choice := requestToolConfirmCtx(ctx, tool, detail, c.currentSession(), action, resource)
+		choice := requestToolConfirmCtx(ctx, c.toolConfirms(), tool, detail, c.currentSession(), action, resource)
 		switch choice {
 		case "always":
 			// 持久化 allow：对整条命令的每个子命令都记一条（下次免弹）
@@ -675,25 +761,10 @@ func (c *ChatService) rejectPendingFor(sessionID string) {
 	if sessionID == "" {
 		return
 	}
-	toolConfirmRegistry.mu.Lock()
-	var doomed []string
-	for id := range toolConfirmRegistry.pending {
-		doomed = append(doomed, id)
-	}
-	// 注意：pending 不带 sessionID 元数据，这里用「清空全部」最安全——
+	// pending 不带 sessionID 元数据，这里用「清空全部」最安全——
 	// 因为确认是全局串行的（confirmMu），存在多个 pending 时必然是
 	// 并行工具在同轮内同时发起；用户拒绝其中一个通常意味着不信任整轮。
-	for _, id := range doomed {
-		ch := toolConfirmRegistry.pending[id]
-		delete(toolConfirmRegistry.pending, id)
-		if ch != nil {
-			select {
-			case ch <- "reject":
-			default:
-			}
-		}
-	}
-	toolConfirmRegistry.mu.Unlock()
+	c.toolConfirms().clearAll()
 }
 
 // StopChat 停止指定会话的生成（Wails 绑定）。
@@ -738,23 +809,19 @@ func (c *ChatService) shutdown() {
 	// 后续 CancelAll/Wait 期间若有事件到达，不应再看到僵尸会话态）。
 	c.CleanupAllSessionRuntime()
 	// B4：先停调度器（它可能正要 fire 新一轮），再取消运行中的会话。
-	if scheduler != nil {
-		scheduler.Stop()
+	if cs := c.scheduler(); cs != nil {
+		cs.Stop()
 	}
 	if c.runs != nil {
 		c.runs.CancelAll()
 		c.runs.Wait(5 * time.Second)
 	}
-	// P5-2：关闭 MCP 服务器进程（含整树终止）并清理进程级工具源。
-	if c.mcp != nil {
-		c.mcp.Shutdown()
+	// Phase 5：经 Extension Host 统一关闭 MCP 与外部插件（逆序生命周期）。
+	if c.ext != nil {
+		c.ext.Shutdown(context.Background())
 	}
 	if GetMCPSource() == c.mcp {
 		SetMCPSource(nil)
-	}
-	// C2：关闭外部插件进程（整树终止）。
-	if c.plugins != nil {
-		c.plugins.Shutdown()
 	}
 }
 
@@ -865,9 +932,9 @@ type streamResponse struct {
 	} `json:"choices"`
 	// Usage 仅在最后一个 chunk（含 stream_options.include_usage）出现（P0-4）。
 	Usage *struct {
-		PromptTokens     int `json:"prompt_tokens"`
-		CompletionTokens int `json:"completion_tokens"`
-		TotalTokens      int `json:"total_tokens"`
+		PromptTokens        int `json:"prompt_tokens"`
+		CompletionTokens    int `json:"completion_tokens"`
+		TotalTokens         int `json:"total_tokens"`
 		PromptTokensDetails *struct {
 			CachedTokens int `json:"cached_tokens"`
 		} `json:"prompt_tokens_details"`
@@ -939,417 +1006,23 @@ func (c *ChatService) StreamChatScoped(sessionID string, messages []ChatMessage,
 // UsePiCLI 时改为调用本机 Pi CLI（见 pi.go）。
 // workspacePath 为当前工作区绑定目录，作为工具执行的工作根（工具可在工作区访问本地文件系统）。
 func (c *ChatService) streamChat(ctx *AppContext, sessionID string, messages []ChatMessage, reasoningEffort, workspacePath string) error {
-	// goal 续跑（D1）：messages 为空 + 该会话有 active 且 armed 的目标 →
-	// 合法的自动续跑请求——上下文照常从 store 构建，`<goal_round>` 提示由
-	// buildConversation 注入。无目标时仍拒绝空消息（普通发送必须有内容）。
-	goalFollowup := false
-	if len(messages) == 0 && sessionID != "" {
-		if g, err := c.mustSessionStore().GetGoal(sessionID); err == nil && g != nil &&
-			g.Phase == GoalPhaseActive && c.isGoalArmed(sessionID) {
-			goalFollowup = true
-			messages = nil
+	// Phase 2：运行循环已迁入 AgentSession.Prompt（蓝图 §4.1）。本方法仅作
+	// ChatService 侧的薄入口，保持既有调用方（StreamChat/StreamChatScoped、
+	// subagent、scheduler 等）的签名与行为不变。
+	return c.newAgentSession().Prompt(ctx, sessionID, messages, reasoningEffort, workspacePath)
+}
+
+// newAgentSession 构造绑定本服务的 AgentSession（核心组件 + Runtime Services）。
+func (c *ChatService) newAgentSession() *AgentSession {
+	core := c.core
+	if core == nil {
+		var store SessionStoreIface
+		if st, serr := c.sessionStore(); serr == nil {
+			store = st
 		}
+		core = NewAgentCore(store, builtinToolRegistry{}, sseModelProvider{}, c.perms, wailsEventBus{}, defaultResourceLoader{})
 	}
-	if len(messages) == 0 && !goalFollowup {
-		return fmt.Errorf("消息列表为空")
-	}
-
-	// 每次生成使用可取消的上下文：StopChat（前端「停止」按钮）或应用关闭时可中断
-	// 内置 HTTP 流式请求与 Pi 子进程，避免残留请求/孤儿进程。
-	runCtx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	// P4：按会话登记运行。同一会话重复发起 → 明确错误；并发超限 → 排队（可取消）。
-	if err := c.runs.Begin(runCtx, sessionID, cancel); err != nil {
-		return err
-	}
-	defer c.runs.End(sessionID)
-
-	// K2：运行态广播——后端发起的轮次（goal 自动续跑）不经前端 sendPayload，
-	// 不广播会让 composer 显示"可输入"（发送被 RunRegistry 拒）、停止按钮消失。
-	// source 区分触发方：goal 续跑 vs 用户发送。
-	app0 := application.Get()
-	goalFollowupSource := "user"
-	if goalFollowup {
-		goalFollowupSource = "goal"
-	}
-	emitRunning(app0, sessionID, true, goalFollowupSource)
-	defer emitRunning(app0, sessionID, false, goalFollowupSource)
-
-	// P0-4：清掉上一轮残留 usage，保证 GetLastUsage 只反映本轮。
-	c.clearLastUsage(sessionID)
-
-	// P5-4：worktree 隔离。若该会话已分配 worktree，工具的工作根切换到
-	// worktree 目录——其它会话的改动在同一仓库的不同工作区，互不覆盖。
-	// 未分配（非 Git 仓库 / 未启用）时保持工作区原路径，行为与 P5-4 之前一致。
-	// 工具指引与 AGENTS.md 也随之指向 workRoot：agent 看到的即是它真正能改的树。
-	workRoot := c.resolveWorkRoot(sessionID, workspacePath)
-	// D1/D5：注册本会话的工具生命周期回调（幂等覆盖；workRoot 供 worktree 创建）。
-	c.registerGoalLifecycle(sessionID, workRoot)
-
-	app := application.Get()
-	if app == nil {
-		return fmt.Errorf("应用尚未初始化")
-	}
-
-	// agent:settled 是「不会再有自动工作」的权威信号（Pi 语义：agent_end 之后仍可能有
-	// 重试/溢出恢复/压缩重试/排队）。用 defer 保证任何退出路径恰好发一次。
-	// runStarted=false 时（如缺少 API Key 的早期校验失败）不发 settled——
-	// 那时根本没开始一轮运行，前端也没进入「生成中」。
-	runStarted := false
-	settledAborted := false
-	defer func() {
-		if runStarted {
-			emitAgentSettled(app, sessionID, settledAborted)
-			// D3：本轮结束清空重复调用窗口（新的一轮语境重置）
-			clearRepeatTracker(sessionID)
-			// 审计 C8：本轮结束，清空「超限跳过快照」的会话级记录——
-			// 新一轮的快照集合重新开始，旧记录不再属于当前语境。
-			if store, serr := c.sessionStore(); serr == nil {
-				store.clearSkippedOverlimit(sessionID)
-			}
-			// D1：目标驱动——armed + active 时推进轮次并自动续跑
-			//（blocked/上限耗尽 → 解除续跑并经 emit 通知前端）。
-			c.driveGoalAfterSettled(sessionID, func(kind, msg string) {
-				if kind == "goal" {
-					app.Event.Emit("chat:error", chatDelta{Delta: msg, SessionID: sessionID})
-				}
-			})
-		}
-	}()
-
-	settingsSvc, err := c.settingsService(ctx)
-	if err != nil {
-		return err
-	}
-	// B3：项目级 config.jsonc（<工作区>/.deepseek-desktop/config.jsonc）。
-	// 合并顺序：默认值 ← 全局 config ← 项目 config ← 请求级 override（最右优先）；
-	// wrapProjectSettings 在 scoped 存在时把项目层插到 scoped 的 base 之下。
-	// 需项目信任才生效；未信任/解析失败都降级为纯全局设置（不阻断）。
-	// 每轮重读一次：热重载不做——每轮重读已等价（P3-3 验证过的取舍）。
-	//
-	// 注意：解析的是 **workRoot**（worktree 里的项目配置跟随 worktree，
-	// 与工具工作根一致）；worktree 未启用时它就是工作区原路径。
-	settingsSvc = wrapProjectSettings(settingsSvc, workRoot)
-	settings := settingsSvc.GetSettings()
-	// C2：外部插件配置随每轮同步（settings 保存后下一轮生效；进程按需惰性启动）。
-	if c.plugins != nil {
-		c.plugins.SetConfigs(settings.ExternalPlugins)
-	}
-
-	// 可选的本机 Pi CLI 子进程模式：由 Pi 自带模型配置与工具执行，输出经 chat:* 事件回传。
-	// 该模式不需要本应用的 API Key/网关，也不再走下面的内置工具循环。
-	if settings.UsePiCLI {
-		runStarted = true // 子进程即将启动 → 产生了一次真实运行
-		// P5-4：Pi 子进程的 cwd 也切到 workRoot，隔离语义与内置工具一致。
-		err := c.streamViaPi(runCtx, app, settings, messages, workRoot)
-		if err != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
-			settledAborted = true
-		}
-		return err
-	}
-
-	// 解析生效端点：网关可用时（UseGateway 且探测成功）走 DSH 本地 OpenAI 网关，
-	// 否则回退直连 DeepSeek API（行为向后兼容）。
-	baseURL, apiKey, viaGateway := resolveChatEndpointFor(settingsSvc)
-	// 匿名网关（无 API Key）是合法部署：网关自身接受匿名请求。
-	// 仅当回退到直连模式时才要求本地 API Key。
-	if apiKey == "" && !viaGateway {
-		return fmt.Errorf("尚未配置 API Key，请先在设置中填写")
-	}
-
-	// ── 上下文构建（P0-2）──
-	// 优先从会话存储构建：它会应用 context_edit（P0-1）与 compaction（P0-2），
-	// 使「发给模型的上下文」与「本地历史」解耦——长会话才能持续工作。
-	// 若 store 不可用或落后于前端（例如前端有未落盘消息），退回前端传入的 messages。
-	contextSource := messages
-	if sessionID != "" {
-		if store, serr := c.sessionStore(); serr == nil {
-			if view, verr := store.contextView(sessionID); verr == nil {
-				if len(view.Entries) >= len(messages) {
-					// ── A8：压缩的第 0 级——确定性修剪（不调 LLM）──
-					// 超预算时先削掉历史里长工具结果的中间跨度；仍超才走下面的 LLM 摘要。
-					// 只作用于**发给模型的副本**：本地历史/导出/undo 看到的仍是原文。
-					prunedMsgs, _ := c.applyLevelZeroPruning(view.contextMessages(), settings)
-					// 自动压缩：达到阈值则先摘要再发送；失败仅降级，不阻塞本轮。
-					if settings.CompactionEnabled && needsLevelOneCompaction(prunedMsgs, settings) {
-						if out, cerr := c.compactContext(sessionID, "threshold", baseURL, apiKey, settings.Model, settings, false); cerr != nil {
-							logCompactionFailure("threshold", cerr)
-						} else if out.Compacted {
-							log.Printf("上下文压缩完成：%d → %d tokens，保留 %d 条消息",
-								out.TokensBefore, out.TokensAfter, out.MessagesKept)
-							if view2, verr2 := store.contextView(sessionID); verr2 == nil {
-								view = view2
-							}
-						}
-					}
-					contextSource = prunedMsgs
-				}
-			}
-		}
-	}
-
-	// P5-4：worktree 隔离。若该会话已分配 worktree，工具的工作根切换到
-	// worktree 目录——其它会话的改动在同一仓库的不同工作区，互不覆盖。
-	// 未分配（非 Git 仓库 / 未启用）时保持工作区原路径，行为与 P5-4 之前一致。
-	// 工具指引与 AGENTS.md 也随之指向 workRoot：agent 看到的即是它真正能改的树。
-
-	// 组装一次请求所需的 reqMessage（工具指引 + AGENTS.md 项目指引 + 上下文源）。
-	buildConversation := func() ([]reqMessage, error) {
-		msgs := contextSource
-		if settings.UseTools {
-			msgs = prependToolGuidance(msgs, workRoot)
-		}
-		// A6：计划模式指引——放在工具指引之外（计划模式由工具开关决定是否可用，
-		// 但「只调研不执行」的约束在两种模式下都成立）。
-		if g := c.sessionPlanGuidance(sessionID); g != "" {
-			msgs = append([]ChatMessage{{Role: "system", Content: g}}, msgs...)
-		}
-		// 项目指引（P3-3 + A3 globs）：**刻意放在 UseTools 之外**——
-		// AGENTS.md 与 instruction globs 是项目上下文（命名约定、目录结构、
-		// 编码规范），与「有没有工具」无关。挂在工具开关下会让「关掉工具」
-		// 连带丢掉整个项目指引，与 P29 的 Skills 是同一类缺陷。
-		if g := agentsGuidance(workRoot, settings.InstructionGlobs); g != "" {
-			msgs = append([]ChatMessage{{Role: "system", Content: g}}, msgs...)
-		}
-		// Skills（agentskills.io / Pi）：只注入**元数据**（名称+描述+路径），
-		// 正文由模型用 /skill:<name> 按需拉取，避免撑爆上下文。
-		//
-		// **刻意放在 UseTools 之外**：技能是 agent 能力，正文可能完全不涉及工具
-		// （例如「review」只做分析）。挂在工具开关下会让「关掉工具」连带丢掉
-		// 整个技能体系——实测踩到（useTools:false 时模型看不到任何技能）。
-		if sk := skillsGuidance(discoverSkills(workRoot)); sk != "" {
-			msgs = append([]ChatMessage{{Role: "system", Content: sk}}, msgs...)
-		}
-		// D1：目标轮次提示——active 且 armed 时在提示尾部追加 `<goal_round>` 块
-		//（Objective / Round N/M / 续跑纪律），对齐 DSH renderGoalRoundPrompt。
-		if gp := c.maybeAppendGoalPrompt(sessionID, ""); gp != "" {
-			msgs = append(msgs, ChatMessage{Role: "system", Content: gp})
-		}
-		// P5-1：prompt 钩子（准入前改写单条消息内容），在工具指引注入后应用，
-		// 因此钩子看到的是最终发给模型的文本。
-		msgs = applyPromptHooks(runCtx, c.hookDispatcher(), sessionID, msgs)
-		return buildReqMessages(msgs)
-	}
-
-	// 构建工具集（P5-2）：内置工具 + 已同步的 MCP 工具（`<server>_<tool>`）。
-	// 只同步一次，避免每轮流式请求都拉 tools/list；MCP 失败仅降级为「不含 MCP 工具」，
-	// 不阻塞内置工具（对齐 P5-1 的 degrade-not-block 语义）。
-	// B2a 单层约束：子代理会话（DB 里 parent_session_id 非空）不再获得 subagent
-	// 三件套，从源头杜绝「子代理再派生子代理」的无限递归。
-	// 用 DB 而非内存注册表判定：重启后父子关系仍在，约束依然生效。
-	isChildSession := false
-	if store := c.mustSessionStore(); store != nil && sessionID != "" {
-		if p, perr := store.ParentSessionID(sessionID); perr == nil && p != "" {
-			isChildSession = true
-		}
-	}
-	var tools []map[string]any
-	if settings.UseTools {
-		tools = ToolDefinition()
-		// B1：codemode 仅在设置开启时可用（默认关闭——更强大的能力由用户显式打开）。
-		if settings.CodeModeEnabled {
-			tools = append(tools, toolFunction("codemode",
-				"用 JavaScript 编写一段程序，在一次调用里完成多个工具操作（比逐轮调用快一个量级）。可用 tools.call(name, args) 调单个工具、tools.callAll([{name,args},...]) 并行调多个、tools.list() 查可用工具；用 console.log 输出；最后 return 一个字符串作为结果。脚本在沙箱内运行：只有 tools 与 console，没有文件/网络访问——所有副作用仍走工具层（权限确认、快照、输出上限）。适用于批量重构、批量读取、多步验证。",
-				map[string]any{
-					"code": toolParam("string", "完整的 JS 脚本（可用 ```js 围栏包裹）"),
-				}, []string{"code"}))
-		}
-		// B2a：subagent 三件套仅在设置开启、且当前不是子代理会话时可用。
-		if settings.SubagentEnabled && !isChildSession {
-			tools = append(tools,
-				toolFunction("spawn_agent",
-					"【派生子代理】创建一个后台子代理会话去完成指定任务，立即返回子会话 ID（不阻塞）。子代理是完整会话，可用 worktree 隔离（默认开）。用 agent_status 查进度、agent_result 取结果。父会话可继续对话。",
-					map[string]any{
-						"prompt":   toolParam("string", "子代理要完成的任务（具体、可验证）"),
-						"worktree": toolParam("boolean", "是否启用 worktree 文件隔离（默认 true）"),
-					}, []string{"prompt"}),
-				toolFunction("agent_status",
-					"查询子代理状态（运行中/已完成/失败/已取消）。",
-					map[string]any{"id": toolParam("string", "spawn_agent 返回的子会话 ID")},
-					[]string{"id"}),
-				toolFunction("agent_result",
-					"取子代理的最终结果文本（未结束时返回当前状态，不阻塞）。",
-					map[string]any{"id": toolParam("string", "子会话 ID")},
-					[]string{"id"}),
-			)
-		}
-		// B2b：team 四件套仅在设置开启、且当前不是子代理会话时可用
-		// （单层约束：团队成员是子代理，看不到 team_create，不能建子团队）。
-		if settings.TeamEnabled && !isChildSession {
-			tools = append(tools,
-				toolFunction("team_create",
-					"【创建 agent 团队】把多个独立任务交给一组并行子代理，它们共享同一个目标，各自独立工作。立即返回 team ID（不阻塞）；用 team_status 查进度、team_results 取汇总（按任务顺序）。适合可并行的调研/审查/多文件改动。",
-					map[string]any{
-						"goal": toolParam("string", "团队共享目标（所有成员都会看到）"),
-						"tasks": map[string]any{
-							"type": "array", "description": "成员任务列表，最多 8 个；按此顺序汇总",
-							"items": map[string]any{
-								"type": "object",
-								"properties": map[string]any{
-									"label":  toolParam("string", "成员简称（如「前端」「后端」，留空自动编号）"),
-									"prompt": toolParam("string", "该成员要完成的具体任务"),
-								},
-								"required": []string{"prompt"},
-							},
-						},
-					}, []string{"goal", "tasks"}),
-				toolFunction("team_status",
-					"查团队进度：每个成员的状态与当前运行数。",
-					map[string]any{"id": toolParam("string", "team_create 返回的 team ID")},
-					[]string{"id"}),
-				toolFunction("team_results",
-					"取团队汇总：各成员的结果按任务顺序排列。未全部结束则返回当前状态（不阻塞）。",
-					map[string]any{"id": toolParam("string", "team ID")},
-					[]string{"id"}),
-				toolFunction("team_cancel",
-					"取消团队：停止仍在运行或等待中的成员，已完成成员的结果保留。",
-					map[string]any{"id": toolParam("string", "team ID")},
-					[]string{"id"}),
-			)
-		}		// B4：schedule 五件套仅在设置开启时可用（作业在用户不在场时也会发起轮次）。
-		if settings.JobEnabled {
-			tools = append(tools,
-				toolFunction("schedule_create",
-					"【登记定时任务】到点后把任务内容作为一条消息发进当前会话并执行（结果留在会话历史里，用户回来直接看）。适合「每天早上检查构建」「每 30 分钟巡检一次」这类周期需求。",
-					map[string]any{
-						"prompt": toolParam("string", "到点要执行的任务内容（会作为消息发进当前会话）"),
-						"kind":   toolParam("string", "触发类型：once（一次性，需 runAtMs 或 delayMinutes）/ daily（每天，需 hour+minute）/ interval（每 N 分钟，需 intervalMinutes）。缺省 once"),
-						"name":   toolParam("string", "任务简称（列表里显示用，可留空）"),
-						"hour":           toolParam("integer", "daily 专用：小时 0-23"),
-						"minute":         toolParam("integer", "daily 专用：分钟 0-59"),
-						"intervalMinutes": toolParam("integer", "interval 专用：间隔分钟数 >=1"),
-						"runAtMs":        toolParam("number", "once 专用：触发的 Unix 毫秒时间戳（与 delayMinutes 二选一）"),
-						"delayMinutes":   toolParam("integer", "once 专用：N 分钟后触发（比 runAtMs 好算时用）"),
-						"maxRuns":        toolParam("integer", "最多触发次数（达到后自动停用；不限就别传）"),
-					}, []string{"prompt"}),
-				toolFunction("schedule_list",
-					"列出当前会话的全部定时任务（含下次触发时间）。",
-					map[string]any{}, nil),
-				toolFunction("schedule_cancel",
-					"停用一个定时任务（记录保留，可恢复）。",
-					map[string]any{"id": toolParam("string", "任务 ID（schedule_list 里取）")},
-					[]string{"id"}),
-				toolFunction("schedule_resume",
-					"重新启用一个已停用的定时任务。",
-					map[string]any{"id": toolParam("string", "任务 ID")},
-					[]string{"id"}),
-				toolFunction("schedule_delete",
-					"彻底删除一个定时任务。",
-					map[string]any{"id": toolParam("string", "任务 ID")},
-					[]string{"id"}),
-			)
-		}		// A6：exit_plan_mode 仅在计划模式开启时可用（DSH 的 progressive admission）。
-		if store := c.mustSessionStore(); store != nil && sessionID != "" {
-			if on, gerr := planModeOf(store.db, sessionID); gerr == nil && on {
-				tools = append(tools, toolFunction("exit_plan_mode",
-					"【仅计划模式】提交完整计划供用户审阅。批准后退出计划模式并开始执行；用户可要求继续修改（反馈会回到本工具结果）。计划须为 markdown 且以 # 标题开头。",
-					map[string]any{
-						"plan": toolParam("string", "完整计划（markdown，以 # 标题开头）"),
-					}, []string{"plan"}))
-			}
-		}
-		if c.mcp != nil {
-			c.mcp.Sync(runCtx)
-			tools = append(tools, c.mcp.ToolDefinitions(runCtx)...)
-		}
-	}
-	conversation, err := buildConversation()
-	if err != nil {
-		return err
-	}
-	// 每轮流式请求：返回待执行的工具调用（若有）与是否终止。
-	streamer := func(conv []reqMessage) ([]*ToolCall, bool, error) {
-		return c.streamOnce(runCtx, app, sessionID, baseURL, apiKey, settings.Model, conv, reasoningEffort, tools)
-	}
-	// 工具生命周期观察者（P0-3）：把 start/update/diff/end 翻译为 Wails 事件。
-	// 同时统计**已执行的工具数**——这是重试的安全闸门：工具跑过就绝不整体重跑。
-	retrySt := &retryState{}
-	observer := func(ev ToolEvent) {
-		switch ev.Kind {
-		case "start":
-			retrySt.toolsRun++
-			emitToolStart(app, sessionID, ev)
-		case "update":
-			emitToolUpdate(app, sessionID, ev.Call.ID, ev.Partial, ev.Elapsed)
-		case "diff":
-			if ev.Diff != nil {
-				emitToolDiff(app, sessionID, ev.Call.ID, *ev.Diff)
-			}
-		case "end":
-			emitToolEnd(app, sessionID, ev)
-		}
-	}
-	// P2-2：为本轮创建快照记录器（turn = 已有 assistant 消息数）。
-	// 快照只在真正发生文件改动时才落库，因此无改动的对话不产生垃圾行。
-	var snapSinks []SnapshotSink
-	if sessionID != "" {
-		if store, serr := c.sessionStore(); serr == nil {
-			turn := 0
-			if view, verr := store.contextView(sessionID); verr == nil {
-				for _, e := range view.Entries {
-					if e.Role == "assistant" {
-						turn++
-					}
-				}
-			}
-			// 快照的 containment 根用 workRoot：回滚只允许触碰 worktree 内的路径。
-			rec := NewSnapshotRecorder(store, sessionID, workRoot, turn)
-			snapSinks = []SnapshotSink{func(path string, existed bool, content []byte, mode os.FileMode) {
-				_ = rec.Capture(path, existed, content, mode)
-			}}
-		}
-	}
-
-	// 预检已通过，即将发起第一次模型请求 → 从此算「一轮真实运行」。
-	runStarted = true
-
-	// P5-1：session_start 钩子（横切逻辑在此初始化/注入上下文）。
-	c.dispatchHook(runCtx, HookSessionStart, &HookEvent{SessionID: sessionID})
-
-	// 首轮：对可安全重试的 provider 错误（尚未流式输出的 429/5xx、建连失败）
-	// 做指数退避重试；工具一旦执行过就绝不重跑（见 runTurnWithRetry 的约束）。
-	loopErr := runTurnWithRetry(runCtx, func() error {
-		_, err := runToolLoopObserved(runCtx, sessionID, c.mustSessionStore(), conversation, streamer, c.confirmFuncCtx(), workRoot, observer, c.hookDispatcher(), snapSinks...)
-		return err
-	}, retrySt, settings, app, sessionID)
-
-	// 溢出恢复：provider 报「超上下文」时压缩一次并重试（Pi 的 compact-and-retry 一次）。
-	// 注意 loopErr 在压缩成功后被覆盖；重跑同样走重试包装（但 toolsRun 已 >0 时会直接放弃）。
-	if loopErr != nil && sessionID != "" && settings.CompactionEnabled && isContextOverflow(loopErr.Error()) {
-		if out, cerr := c.compactContext(sessionID, "overflow", baseURL, apiKey, settings.Model, settings, true); cerr != nil {
-			logCompactionFailure("overflow", cerr)
-		} else if out.Compacted {
-			log.Printf("上下文溢出恢复：压缩 %d → %d tokens 后重试一次", out.TokensBefore, out.TokensAfter)
-			if store, serr := c.sessionStore(); serr == nil {
-				if view, verr := store.contextView(sessionID); verr == nil {
-					contextSource = view.contextMessages()
-					if conv2, berr := buildConversation(); berr == nil {
-						loopErr = runTurnWithRetry(runCtx, func() error {
-							_, err := runToolLoopObserved(runCtx, sessionID, c.mustSessionStore(), conv2, streamer, c.confirmFuncCtx(), workRoot, observer, c.hookDispatcher(), snapSinks...)
-							return err
-						}, retrySt, settings, app, sessionID)
-					}
-				}
-			}
-		}
-	}
-
-	// P5-1：turn_end 钩子（工具循环结束后触发，无论本轮是否成功）。
-	c.dispatchHook(runCtx, HookTurnEnd, &HookEvent{SessionID: sessionID})
-
-	if loopErr != nil {
-		if errors.Is(loopErr, context.Canceled) || errors.Is(loopErr, context.DeadlineExceeded) {
-			// 用户主动停止：按正常结束处理，保留已生成的部分内容（前端会落盘）。
-			settledAborted = true
-			app.Event.Emit("chat:done", "")
-			return nil
-		}
-		app.Event.Emit("chat:error", loopErr.Error())
-		return loopErr
-	}
-	app.Event.Emit("chat:done", "")
-	return nil
+	return NewAgentSession(core, c)
 }
 
 // streamFunc 单轮流式请求的抽象（供 runToolLoop 与单测注入）。
@@ -1359,7 +1032,8 @@ type streamFunc func(conversation []reqMessage) ([]*ToolCall, bool, error)
 // prependToolGuidance 在工具启用时于消息头部注入系统提示：
 // 采用 Pi（earendil-works/pi）风格的「工具片段 + 使用准则」，引导模型直接操作工作区，
 // 而不是要求用户手动运行 tree/dir/type 等命令。
-func prependToolGuidance(messages []ChatMessage, workspacePath string) []ChatMessage {
+// toolGuidanceText 生成工具使用指引的 system 文本（供 SystemPrompt 与 prependToolGuidance 共用）。
+func toolGuidanceText(workspacePath string) string {
 	var sb strings.Builder
 	sb.WriteString("你可以使用以下工具直接操作本地文件系统")
 	if workspacePath != "" {
@@ -1377,7 +1051,12 @@ func prependToolGuidance(messages []ChatMessage, workspacePath string) []ChatMes
 	sb.WriteString("优先用 ls / read / grep / find 自己查证，不要让用户手动运行 tree、dir、type 再贴给你。\n")
 	sb.WriteString("修改既有代码请用 read 先看清上下文，再用 edit 做最小精确替换，避免用 write 整体覆盖。\n")
 	sb.WriteString("如果工具返回错误，请阅读错误信息并修正参数后重试，不要重复同样的失败调用。")
-	return append([]ChatMessage{{Role: "system", Content: sb.String()}}, messages...)
+	return sb.String()
+}
+
+// prependToolGuidance 在工具启用时于消息头部注入系统提示（兼容旧调用与单测）。
+func prependToolGuidance(messages []ChatMessage, workspacePath string) []ChatMessage {
+	return append([]ChatMessage{{Role: "system", Content: toolGuidanceText(workspacePath)}}, messages...)
 }
 
 // runToolLoop 执行工具调用循环：streamer 每轮返回工具调用即执行并回传，
@@ -1391,7 +1070,7 @@ func runToolLoop(conversation []reqMessage, streamer streamFunc, confirm Confirm
 // runToolLoopCtx 是带取消上下文的版本：ctx 会一路传到工具确认门禁，
 // 使 StopChat / 应用关闭能中断「等待用户批准」的阻塞（见 ANALYSIS.md §2 A1）。
 func runToolLoopCtx(ctx context.Context, conversation []reqMessage, streamer streamFunc, confirm ConfirmFuncCtx, workDir string) ([]reqMessage, error) {
-	return runToolLoopObserved(ctx, "", nil, conversation, streamer, confirm, workDir, nil, nil)
+	return runToolLoopObserved(ctx, "", nil, nil, nil, nil, nil, nil, nil, nil, nil, conversation, streamer, confirm, workDir, nil, nil)
 }
 
 // runToolLoopObserved 在 runToolLoopCtx 基础上接受工具生命周期观察者与内部钩子分发器。
@@ -1404,7 +1083,7 @@ func runToolLoopCtx(ctx context.Context, conversation []reqMessage, streamer str
 // P2-2：可选 snapshots sink，用于记录文件前像（/undo）。
 // P5-1：hooks 为内部钩子分发器；非 nil 时对每个 tool_call 应用 HookToolCall
 // （可 Block 阻止、或 Rewrite 改写参数），并对结果应用 HookToolResult（可改写文本）。
-func runToolLoopObserved(ctx context.Context, sessionID string, store *SessionStore, conversation []reqMessage, streamer streamFunc, confirm ConfirmFuncCtx, workDir string, observe ToolObserver, hooks HookDispatcher, snapshots ...SnapshotSink) ([]reqMessage, error) {
+func runToolLoopObserved(ctx context.Context, sessionID string, store *SessionStore, mcpSource MCPToolSource, queues *mutationQueueTable, goalLifecycles *goalLifecycleTable, repeat *repeatReminder, planReviews *planReviewTable, questions *questionTable, scheduler *Scheduler, subagents *subagentRegistryTable, conversation []reqMessage, streamer streamFunc, confirm ConfirmFuncCtx, workDir string, observe ToolObserver, hooks HookDispatcher, snapshots ...SnapshotSink) ([]reqMessage, error) {
 	var snap SnapshotSink
 	if len(snapshots) > 0 {
 		snap = snapshots[0]
@@ -1448,7 +1127,7 @@ func runToolLoopObserved(ctx context.Context, sessionID string, store *SessionSt
 		}
 		// 追加 assistant(tool_calls) 消息（OpenAI 要求 content=null + tool_calls）
 		conversation = append(conversation, assistantToolCallMsg(toolCalls))
-		results, err := executeToolBatch(ctx, sessionID, store, toolCalls, confirm, workDir, emit, &seq, blocked, snap)
+		results, err := executeToolBatch(ctx, sessionID, store, mcpSource, queues, goalLifecycles, repeat, planReviews, questions, scheduler, subagents, toolCalls, confirm, workDir, emit, &seq, blocked, snap)
 		if err != nil {
 			return conversation, err
 		}
@@ -1486,7 +1165,7 @@ type SnapshotSink func(path string, existed bool, content []byte, mode os.FileMo
 // update/end 由各 goroutine 并发发出（前端按 callID 归并）。
 // P5-1：blocked 是「被 HookToolCall 阻止」的调用 → 不执行、直接返回阻止文本，
 // 但仍发出 start/end 事件（前端能看到「已发生」），保持每调用恰好一次的契约。
-func executeToolBatch(ctx context.Context, sessionID string, store *SessionStore, toolCalls []*ToolCall, confirm ConfirmFuncCtx, workDir string, emit func(ToolEvent), seq *int, blocked map[string]string, snap SnapshotSink) ([]toolBatchResult, error) {
+func executeToolBatch(ctx context.Context, sessionID string, store *SessionStore, mcpSource MCPToolSource, queues *mutationQueueTable, goalLifecycles *goalLifecycleTable, repeat *repeatReminder, planReviews *planReviewTable, questions *questionTable, scheduler *Scheduler, subagents *subagentRegistryTable, toolCalls []*ToolCall, confirm ConfirmFuncCtx, workDir string, emit func(ToolEvent), seq *int, blocked map[string]string, snap SnapshotSink) ([]toolBatchResult, error) {
 	n := len(toolCalls)
 	results := make([]toolBatchResult, n)
 	// 先 Finalize 并把参数解析结果与序号固定下来，避免 goroutine 内再改共享结构。
@@ -1513,7 +1192,7 @@ func executeToolBatch(ctx context.Context, sessionID string, store *SessionStore
 	if n == 1 {
 		// 单调用：不必开 goroutine（保留更直接的栈与更低的调度开销）。
 		j := jobs[0]
-		results[j.idx] = runSingleTool(ctx, sessionID, store, j.call, confirm, workDir, emit, j.blockMsg, snap)
+		results[j.idx] = runSingleTool(ctx, sessionID, store, mcpSource, queues, goalLifecycles, repeat, planReviews, questions, scheduler, subagents, j.call, confirm, workDir, emit, j.blockMsg, snap)
 		return results, nil
 	}
 
@@ -1525,7 +1204,7 @@ func executeToolBatch(ctx context.Context, sessionID string, store *SessionStore
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			results[j.idx] = runSingleTool(ctx, sessionID, store, j.call, confirm, workDir, emit, j.blockMsg, snap)
+			results[j.idx] = runSingleTool(ctx, sessionID, store, mcpSource, queues, goalLifecycles, repeat, planReviews, questions, scheduler, subagents, j.call, confirm, workDir, emit, j.blockMsg, snap)
 		}(j)
 	}
 	wg.Wait()
@@ -1534,7 +1213,7 @@ func executeToolBatch(ctx context.Context, sessionID string, store *SessionStore
 
 // runSingleTool 执行单个工具并发出 end 事件（任何结果都必须发 end）。
 // blockMsg 非空表示该调用被内部钩子阻止：直接返回阻止文本，不执行工具。
-func runSingleTool(ctx context.Context, sessionID string, store *SessionStore, call ToolCall, confirm ConfirmFuncCtx, workDir string, emit func(ToolEvent), blockMsg string, snap SnapshotSink) toolBatchResult {
+func runSingleTool(ctx context.Context, sessionID string, store *SessionStore, mcpSource MCPToolSource, queues *mutationQueueTable, goalLifecycles *goalLifecycleTable, repeat *repeatReminder, planReviews *planReviewTable, questions *questionTable, scheduler *Scheduler, subagents *subagentRegistryTable, call ToolCall, confirm ConfirmFuncCtx, workDir string, emit func(ToolEvent), blockMsg string, snap SnapshotSink) toolBatchResult {
 	started := time.Now()
 	if blockMsg != "" {
 		if emit != nil {
@@ -1568,6 +1247,22 @@ func runSingleTool(ctx context.Context, sessionID string, store *SessionStore, c
 	opts = append(opts, withSessionID(sessionID))
 	// A5：todo 工具需要持久化通道（按会话整体覆盖）。
 	opts = append(opts, withStore(store))
+	// Phase 6：MCP 工具源经工具链注入（替代 GetMCPSource 全局旁路）。
+	opts = append(opts, withMCPSource(mcpSource))
+	// Phase 6：每文件 mutation queue 表经工具链注入（替代全局旁路）。
+	opts = append(opts, withMutationQueues(queues))
+	// Phase 6：goal 工具生命周期表经工具链注入（替代全局旁路）。
+	opts = append(opts, withGoalLifecycles(goalLifecycles))
+	// Phase 6：重复调用劝导表经工具链注入（替代全局旁路）。
+	opts = append(opts, withRepeat(repeat))
+	// Phase 6：计划审阅注册表经工具链注入（替代全局旁路）。
+	opts = append(opts, withPlanReviews(planReviews))
+	// Phase 6：提问注册表经工具链注入（替代全局旁路）。
+	opts = append(opts, withQuestions(questions))
+	// Phase 6：定时任务调度器经工具链注入（替代全局旁路）。
+	opts = append(opts, withScheduler(scheduler))
+	// Phase 6：子代理运行时注册表经工具链注入（替代全局旁路）。
+	opts = append(opts, withSubagents(subagents))
 	// A7：持久 shell（审计 A3，2026-11-13：此行此前被损坏的注释吞掉——行内嵌着
 	// 字面 \n 且引用了作用域内不存在的 settings 变量，功能静默失效）。
 	// 取值走进程级开关（persistentshell.go，设置加载/保存时同步），与 ACL 沙箱同一模式。
@@ -1577,8 +1272,8 @@ func runSingleTool(ctx context.Context, sessionID string, store *SessionStore, c
 	// A4：ACL 沙箱（Windows 专属；关闭时行为与引入前完全一致）。
 	opts = append(opts, withAclSandbox(AclSandboxEnabled()))
 	// D1：goal 工具的自动续跑许可回调（create/resume → arm；pause/complete/block/clear → disarm）。
-	// 经进程级注册表注入（runSingleTool 是包级函数不持 ChatService；与 MCP source 同一模式）。
-	if lc := lookupGoalLifecycle(sessionID); lc != nil {
+	// Phase 6：经工具链注入的表读取（未注入时回退全局），与 MCP source 同一模式。
+	if lc := goalLifecycleFor(toolExecOpts{goalLifecycles: goalLifecycles}).lookup(sessionID); lc != nil {
 		opts = append(opts, withGoalLifecycle(lc.arm, lc.disarm))
 		// D5：create_worktree 的执行回调（同一注册表）。
 		if lc.createWorktree != nil {
@@ -1599,7 +1294,7 @@ func runSingleTool(ctx context.Context, sessionID string, store *SessionStore, c
 	// 注入提醒前缀（仅成功执行的结果；错误/拒绝不参与重复统计）。
 	if terr == nil && !rejected && sessionID != "" {
 		key := toolCallKey(call.Name, call.Arguments)
-		if remind, count := recordToolCall(sessionID, key); remind {
+		if remind, count := repeatFor(toolExecOpts{repeat: repeat}).record(sessionID, key); remind {
 			content = repeatAdviceText(call.Name, count) + content
 		}
 	}
@@ -1712,14 +1407,13 @@ func parseSSEFrame(lines []string) (sseFrame, bool) {
 //   - 见到 finish_reason 仍 drain 到流结束（不提前 break），不丢后续 delta
 //   - scanner.Err() 一律返回错误；取消时返回 context.Canceled 而非伪装成功
 //   - chat:error 由 streamChat 统一发射一次，此处不再重复 Emit
-func (c *ChatService) streamOnce(ctx context.Context, app *application.App, sessionID, baseURL, apiKey, model string, conversation []reqMessage, reasoningEffort string, tools []map[string]any) ([]*ToolCall, bool, error) {
-	reqCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
+//
+// streamModel 模型流式调用的共享入口：DSH 宿主 agent/pre-step 瀑布 + 纯核心
+// streamModelCore。只负责请求构造与流式解析；增量/usage 经回调交给调用方
+// （Wails 事件、EventBus、落库等职责由调用方承担）。
+func (c *ChatService) streamModel(ctx context.Context, sessionID, baseURL, apiKey, model, reasoningEffort string, conversation []reqMessage, tools []map[string]any, onDelta func(delta, reasoning string), onUsage func(*usageInfo)) ([]*ToolCall, bool, error) {
 	// P2-1（DSH 插件宿主桥）：agent/pre-step 瀑布——插件可审查/改写本轮消息序列。
 	// fail-open：宿主未启用/超时/错误按原 conversation 继续。
-	// 载荷形态（如实）：本项目把 reqMessage 序列化成 {role, content} 简化面——
-	// 与 DSH 的完整 pre-step decision（startsRequestSeries 等）不同构；插件侧
-	// 只能做文本级审查/改写（如注入上下文、拦截敏感内容）。
 	if exec, hErr := getDshPluginHost(ctx); hErr == nil {
 		payload := map[string]any{"model": model, "messages": serializeReqMessages(conversation)}
 		if res, wErr := exec.RunWaterfall(ctx, "agent/pre-step", payload); wErr == nil && res.Modified {
@@ -1730,95 +1424,35 @@ func (c *ChatService) streamOnce(ctx context.Context, app *application.App, sess
 			}
 		}
 	}
-	req, err := newChatRequestRaw(reqCtx, baseURL, apiKey, model, conversation, reasoningEffort, tools)
-	if err != nil {
-		return nil, false, err
-	}
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return nil, false, fmt.Errorf("网络请求失败: %w", err)
-	}
-	defer resp.Body.Close()
+	return streamModelCore(ctx, baseURL, apiKey, model, reasoningEffort, conversation, tools, onDelta, onUsage)
+}
 
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		msg := extractAPIError(string(body), resp.StatusCode)
-		// 带上状态码：重试判定需要区分 429/5xx（可重试）与 4xx（不可重试）。
-		return nil, false, &APIError{Status: resp.StatusCode, Msg: msg}
-	}
-
-	acc := map[int]*ToolCall{}
-	scanner := bufio.NewScanner(resp.Body)
-	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-	finish := ""
-	sawTerminal := false
+func (c *ChatService) streamOnce(ctx context.Context, app *application.App, sessionID, baseURL, apiKey, model string, conversation []reqMessage, reasoningEffort string, tools []map[string]any) ([]*ToolCall, bool, error) {
+	// 模型流式调用委托给 streamModel（dsh 宿主 pre-step + 纯核心 streamModelCore）；
+	// Wails 事件与 DSH 宿主转发由回调承担，usage 落库/金额估算保留在本函数尾部（行为不变）。
 	var lastUsage *usageInfo
-	var block []string
-	flush := func() error {
-		if len(block) == 0 {
-			return nil
-		}
-		f, _ := parseSSEFrame(block)
-		block = block[:0]
-		if f.apiError != "" {
-			return fmt.Errorf("%s", f.apiError)
-		}
-		if f.done {
-			sawTerminal = true
-		}
-		if len(f.toolCalls) > 0 {
-			ParseToolCalls(f.toolCalls, acc)
-		}
-		if f.content != "" {
-			app.Event.Emit("chat:delta", chatDelta{Delta: f.content, SessionID: sessionID})
-			// P3-1（DSH 插件宿主桥）：llm/stream 观察型转发——插件可观察流式
-			// token（统计/记录/敏感词检测）。emit 而非 waterfall（观察不改写——
-			// 与 DSH 的改写型 listener 语义差异如实记录于 PLUGIN_HOSTING_EVAL），
-			// 异步（单独 goroutine + 宿主侧丢弃积压），流式循环零阻塞。
-			if exec, hErr := getDshPluginHost(ctx); hErr == nil {
-				exec.EmitAsync("llm/stream", map[string]any{
-					"sessionID": sessionID, "delta": f.content, "model": model,
-				})
+	toolCalls, stop, err := c.streamModel(ctx, sessionID, baseURL, apiKey, model, reasoningEffort, conversation, tools,
+		func(delta, reasoning string) {
+			if delta != "" {
+				app.Event.Emit("chat:delta", chatDelta{Delta: delta, SessionID: sessionID})
+				// P3-1（DSH 插件宿主桥）：llm/stream 观察型转发——插件可观察流式
+				// token（统计/记录/敏感词检测）。emit 而非 waterfall（观察不改写——
+				// 与 DSH 的改写型 listener 语义差异如实记录于 PLUGIN_HOSTING_EVAL），
+				// 异步（单独 goroutine + 宿主侧丢弃积压），流式循环零阻塞。
+				if exec, hErr := getDshPluginHost(ctx); hErr == nil {
+					exec.EmitAsync("llm/stream", map[string]any{
+						"sessionID": sessionID, "delta": delta, "model": model,
+					})
+				}
 			}
-		}
-		if f.reasoning != "" {
-			app.Event.Emit("chat:reasoning", chatDelta{Delta: f.reasoning, SessionID: sessionID})
-		}
-		if f.usage != nil {
-			lastUsage = f.usage // 每轮只有一帧带 usage；取最后
-		}
-		if f.terminal {
-			finish = f.finish
-			sawTerminal = true
-		}
-		return nil
-	}
-
-	for scanner.Scan() {
-		line := strings.TrimRight(scanner.Text(), "\r") // 兼容 CRLF
-		if line == "" {
-			if err := flush(); err != nil {
-				return nil, false, err
+			if reasoning != "" {
+				app.Event.Emit("chat:reasoning", chatDelta{Delta: reasoning, SessionID: sessionID})
 			}
-			continue
-		}
-		block = append(block, line)
-	}
-	if err := flush(); err != nil {
+		},
+		func(u *usageInfo) { lastUsage = u },
+	)
+	if err != nil {
 		return nil, false, err
-	}
-	if err := scanner.Err(); err != nil {
-		if reqCtx.Err() != nil {
-			return nil, false, fmt.Errorf("读取响应流中断: %w", reqCtx.Err())
-		}
-		return nil, false, fmt.Errorf("读取响应流失败: %w", err)
-	}
-	if reqCtx.Err() != nil {
-		return nil, false, fmt.Errorf("请求已取消: %w", reqCtx.Err())
-	}
-	// 服务端断连且既无 [DONE] 也无 finish_reason：视为截断，不当作完整回复。
-	if !sawTerminal {
-		return nil, false, fmt.Errorf("响应流被截断（未收到 [DONE] 或 finish_reason）")
 	}
 	// P0-4：每轮（含工具调用轮）usage 都同步缓存 + 发事件。
 	// 缓存供前端 finalizeStream 拉取（异步事件可能晚于落盘，见 GetLastUsage 注释）。
@@ -1827,12 +1461,7 @@ func (c *ChatService) streamOnce(ctx context.Context, app *application.App, sess
 	annotateUsageCost(model, lastUsage)
 	c.recordUsage(sessionID, lastUsage)
 	emitUsage(app, sessionID, lastUsage)
-	ordered := orderedToolCalls(acc)
-	// 需要工具循环：显式 finish_reason=tool_calls，或（兼容部分 provider）有工具调用但未给出 stop。
-	if len(ordered) > 0 && (finish == "tool_calls" || finish == "") {
-		return ordered, false, nil
-	}
-	return ordered, true, nil
+	return toolCalls, stop, nil
 }
 
 // orderedToolCalls 按 index 排序累积的工具调用。
@@ -2025,7 +1654,7 @@ func runTurnWithRetry(
 	run func() error,
 	st *retryState,
 	settings Settings,
-	app *application.App,
+	bus EventBus,
 	sessionID string,
 ) error {
 	for {
@@ -2040,14 +1669,14 @@ func runTurnWithRetry(
 		delay := retryDelay(st.attempts, settings.RetryBaseDelayMs)
 		log.Printf("请求失败，%s 后自动重试（第 %d/%d 次）: %v",
 			delay, st.attempts+1, settings.RetryMaxAttempts, err)
-		if app != nil && sessionID != "" {
-			app.Event.Emit("chat:retry", RetryEvent{
-				SessionID:    sessionID,
-				Attempt:      st.attempts + 1,
-				MaxAttempts:  settings.RetryMaxAttempts,
-				DelayMs:      delay.Milliseconds(),
-				Reason:       err.Error(),
-			})
+		if bus != nil && sessionID != "" {
+			bus.Emit(Event{Type: "chat:retry", Payload: RetryEvent{
+				SessionID:   sessionID,
+				Attempt:     st.attempts + 1,
+				MaxAttempts: settings.RetryMaxAttempts,
+				DelayMs:     delay.Milliseconds(),
+				Reason:      err.Error(),
+			}})
 		}
 		select {
 		case <-time.After(delay):

@@ -10,7 +10,7 @@
 
 | 论文概念（章节） | 实现位置 | 说明 |
 |---|---|---|
-| **Context Paradigm**（§3.3，Γ∞ ≝ 𝜇Γ. Γ×(Γ→Γ)×Σ） | `AppContext` | 组件与环境的**设计意图上的唯一中介**；核心服务（settings/sessionStore/chatService）确实经 `ctx.Get`/`Resolve`。**如实标注（2026-11-17 勘正）**：`mcpSource`/`subagentHost`/`teamHost`/scheduler/confirm·question registry/mutationQueues 是进程级单例，绕过 context——「唯一中介」在测试里完全成立、在生产里被这组单例稀释（详见 ANALYSIS_LENS §2-L1） |
+| **Context Paradigm**（§3.3，Γ∞ ≝ 𝜇Γ. Γ×(Γ→Γ)×Σ） | `AppContext` | 组件与环境的**设计意图上的唯一中介**；核心服务（settings/sessionStore/chatService）确实经 `ctx.Get`/`Resolve`。**如实标注（2026-11-17 勘正，2026-12 Phase 6 更新）**：`subagentHost`/`teamHost`/scheduler/confirm·question registry/mutationQueues 等仍是进程级单例，绕过 context；**`mcpSource` 已于 Phase 6 收编进 AppContext**（key `mcpSource`，经 `GetTyped` 业务解析），其余单例固化为契约（见 §6），「唯一中介」的灰区以制度收尾 |
 | **ctx.set 即 ctx.effect**（§3.3） | `AppContext.Set` | 返回显式逆操作（undo），可恢复到旧值 |
 | **Revertible effects**（§3.1，Γ→Γ×(Γ→Γ)） | `Set` 返回 undo；`Register` 登记 dispose | 每个变更携带逆操作 |
 | **Twisted composition**（Def 1，逆序恢复） | `Close()` 的 LIFO disposers | 简单逆操作按 LIFO 逆序执行（Theorem 16） |
@@ -24,7 +24,7 @@
 | **Component**（Def 48） | `component` 结构体 | `(key, dependsOn, dispose)` 三元组 |
 | **依赖拓扑序卸载**（Theorem 70） | `closeOrderLocked()` | Kahn 拓扑排序：consumer 先于 provider；依赖环使环上组件永久失活并报告（§6.5） |
 | **横切组合 / 右偏覆盖**（P5-1 钩子） | `HookRegistry`（`hooks.go`） | 同 name 多 handler 按注册序执行；首个 `Block` 即停（early cutoff）；最后一个非空 `Rewrite` 覆盖（Σinter 右偏）；handler 报错降级不阻断（partial application） |
-| **声明式配置 + 进程级效应注入**（P5-2 MCP） | `MCPRegistry`（`mcp.go`） | 声明式 `[]MCPServerConfig` 驱动 stdio 子进程生命周期；`MCPToolSource` 进程级单例以 `SetMCPSource` 注入，`execMCP` 经 `GetMCPSource()` 读取。**勘正（2026-11-17）**：这是绕过 context 的进程全局，不是 Σinter——Σinter 是经 context 的读取时拦截（如 StreamChatScoped 的 settings 拦截）；原文的类比属修辞 |
+| **声明式配置 + 进程级效应注入**（P5-2 MCP） | `MCPRegistry`（`mcp.go`） | 声明式 `[]MCPServerConfig` 驱动 stdio/HTTP 子进程生命周期；`MCPToolSource` 于 Phase 6 收编进 AppContext（key `mcpSource`），工具执行经 `toolExecOpts.mcpSource` 透传（`withMCPSource`），不再经 `GetMCPSource()` 全局旁路读取。**勘正（2026-11-17）**：原先的进程全局不是 Σinter——Σinter 是经 context 的读取时拦截（如 StreamChatScoped 的 settings 拦截）；Phase 6 已把该单例迁入 context，原文的类比属修辞 |
 | **Σiso 的文件系统维度**（P5-4 worktree） | `WorktreeRegistry`（`worktree.go`） | 隔离层从「上下文」延伸到「文件系统」：`resolveWorkRoot` 把工具工作根 / AGENTS.md 发现 / Pi cwd / 快照 containment 根统一切到独占 worktree；不支持时降级为恒等映射 |
 | **被签名的依赖声明**（P5-5 更新清单） | `internal/update`（`manifest.go`） | 更新清单用 Ed25519 签名、公钥内置 = provider 的可信来源被固定；下载地址写在被签名的清单里，消除「先下载再校验」的 TOCTOU 窗口；`UpdateService.ApplyDownloadedUpdate` 的「备份 ↔ 还原」是精确逆操作对 |
 
@@ -169,3 +169,29 @@ worktree 把 Σiso 的隔离层从「上下文」延伸到**文件系统**：
 - 环外组件仍按拓扑逆序正常卸载（`order`），保证 Theorem 70 的有序性不因环而整体失效。
 - 正确修法是**拆分环**：把双向依赖分解为互不依赖的 core + 只依赖 core 的 integration
   组件（§6.5 的 `server`/`access-controller` 示例）；`CycleError` 只是让这一诊断可见。
+
+## 6. 进程级单例清单（Phase 6 契约）
+
+蓝图诊断 #2 指出：`mcpSource`、`subagentHost`/`teamHost`、`scheduler`、confirm/question
+registry、`mutationQueues`、`settingsService.OnSave` 闭包是绕过 `AppContext` 的进程级单例，
+使「唯一中介」在测试里成立、在生产里被稀释。Phase 6 采用**方案 A 分批收编 + 方案 B 契约固化**：
+
+| 单例 | 位置 | 状态（Phase 6） |
+|---|---|---|
+| `mcpSource` | `mcp.go`（`GetMCPSource`/`SetMCPSource`） | **已收编**：注册进 `AppContext`（key `mcpSource`），工具执行经 `toolExecOpts.mcpSource` 透传（`withMCPSource`），`ChatService.mcpSource()` 经 `GetTyped[MCPToolSource]` 解析——`GetTyped` 已有真实业务调用方 |
+| `subagentRegistry` | `subagent.go` | 待收编（方案 B 契约，本节固化） |
+| `teamRegistry` | `team.go` | 待收编（方案 B 契约，本节固化） |
+| `scheduler` | `scheduler.go` | **已收编**：`RegisterScheduler` 把调度器注册进 AppContext（key `scheduler`），schedule 工具经 `toolExecOpts.scheduler` 透传（`withScheduler`），`ChatService.scheduler()` 经 `GetTyped` 解析 |
+| `toolConfirmRegistry` | `tools.go` | **已收编**：命名类型 `toolConfirmTable` 注册进 AppContext（key `toolConfirms`），`confirmFuncCtx` 经 `requestToolConfirmCtx` 注入，`ChatService.toolConfirms()` 经 `GetTyped` 解析 |
+| `questionRegistry` | `toolquestion.go` | **已收编**：命名类型 `questionTable` 注册进 AppContext（key `questions`），`execQuestion` 经 `toolExecOpts.questions` 透传（`withQuestions`），`ChatService.questions()` 经 `GetTyped` 解析 |
+| `mutationQueues` | `mutation_queue.go` | **已收编**：命名类型 `mutationQueueTable` 注册进 AppContext（key `mutationQueues`），写/改工具经 `toolExecOpts.queues` 透传（`withMutationQueues`），`ChatService.mutationQueues()` 经 `GetTyped` 解析 |
+| `goalLifecycleRegistry` | `goalround.go` | **已收编**：命名类型 `goalLifecycleTable` 注册进 AppContext（key `goalLifecycles`），工具执行经 `toolExecOpts.goalLifecycles` 透传（`withGoalLifecycles`），`ChatService.goalLifecycles()` 经 `GetTyped` 解析 |
+| `repeatTracker` | `repeatguard.go` | **已收编**：`repeatReminder` 注册进 AppContext（key `repeatTracker`），工具执行经 `toolExecOpts.repeat` 透传（`withRepeat`），`ChatService.repeatTracker()` 经 `GetTyped` 解析 |
+| `planReviewRegistry` | `planmode.go` | **已收编**：命名类型 `planReviewTable` 注册进 AppContext（key `planReviews`），`execExitPlanMode` 经 `toolExecOpts.planReviews` 透传（`withPlanReviews`），`ChatService.planReviews()` 经 `GetTyped` 解析 |
+| `settingsService.OnSave` 闭包 | `settings.go` | 待收编（方案 B 契约，本节固化） |
+
+**契约约定**：上述未收编单例是显式声明的进程级注册表，不是隐式全局。它们的生命周期
+由 `ChatService.shutdown()` / 测试 `t.Cleanup` 统一管理；后续收编时，应把它们作为
+`AppContext.Register` 的组件迁入，声明对 `sessionStore`/`settings` 的依赖，由 Kahn 序
+自动保证卸载顺序（见 §5），从而消灭「测试里成立、生产里绕过」的灰区。收编完成前，
+任何新增单例必须登记到本表，禁止新增无登记的隐式全局。

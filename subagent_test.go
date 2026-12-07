@@ -451,7 +451,6 @@ func TestListSubagents(t *testing.T) {
 	}
 }
 
-
 // TestSubagentSettledEvent 子代理结束时发给父会话的通知事件（B2a）。
 func TestSubagentSettledEvent(t *testing.T) {
 	setupTestApp(t)
@@ -482,6 +481,7 @@ func TestSubagentSettledEvent(t *testing.T) {
 		t.Fatalf("事件负载不符: %+v", ev)
 	}
 }
+
 // TestSpawnSubagentCap 每个父会话同时最多 maxRunningSubagentsPerParent 个运行中子代理。
 //
 // 不真跑 3 个网关请求——直接把注册表状态置为 running，

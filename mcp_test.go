@@ -365,7 +365,7 @@ func TestMCPToolExecuteThroughExecuteToolCtx(t *testing.T) {
 
 	got, err := executeToolCtx(context.Background(),
 		ToolCall{Name: "fake_echo", Arguments: map[string]any{"message": "hi"}},
-		func(context.Context, string, string) bool { return true }, "", nil)
+		func(context.Context, string, string) bool { return true }, "", nil, withMCPSource(fake))
 	if err != nil {
 		t.Fatalf("执行失败: %v", err)
 	}
@@ -397,10 +397,10 @@ func TestMCPNormalizeActionAndResource(t *testing.T) {
 func TestSanitizeMCPServers(t *testing.T) {
 	in := []MCPServerConfig{
 		{Name: "a", Command: "cmd-a", Enabled: true},
-		{Name: "  ", Command: "cmd-empty"},     // 空名丢弃
-		{Name: "b", Command: "   "},            // 空命令丢弃
+		{Name: "  ", Command: "cmd-empty"},            // 空名丢弃
+		{Name: "b", Command: "   "},                   // 空命令丢弃
 		{Name: "a", Command: "cmd-a2", Enabled: true}, // 同名覆盖
-		{Name: "bad name", Command: "cmd"},     // 含空白名丢弃
+		{Name: "bad name", Command: "cmd"},            // 含空白名丢弃
 		{Name: "c", Command: "cmd-c", Args: []string{" --x", ""}},
 	}
 	got := sanitizeMCPServers(in)

@@ -1289,7 +1289,7 @@ func legacySessionsDir(tb testing.TB) string {
 // testMigrateLegacyJSONRemovesAfterCommit（审计 A6）：
 // 迁移成功后源文件必须「commit 之后再删除」——绝不在提交前动源文件；
 // 删除（而非改名成新扩展名）同时避免触发安全软件的勒索行为启发式
-//（火绒 ADV:Ransom/Genalocker.A 实测误报，见 ANALYSIS_LENS §8.3）。
+// （火绒 ADV:Ransom/Genalocker.A 实测误报，见 ANALYSIS_LENS §8.3）。
 func testMigrateLegacyJSONRemovesAfterCommit(t *testing.T) {
 	isolatedHome(t)
 	dir := legacySessionsDir(t)

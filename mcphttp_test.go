@@ -531,9 +531,9 @@ func TestMCPRegistryHTTPIntegration(t *testing.T) {
 
 func TestSanitizeMCPServersHTTP(t *testing.T) {
 	in := []MCPServerConfig{
-		{Name: "a", URL: "https://x", Enabled: true},          // 纯 HTTP：合法
-		{Name: "b", URL: "https://y", Command: "also"},        // 双传输：URL 优先（sanitize 不拒绝，Sync 分派）
-		{Name: "c", Command: "stdio-only", Enabled: true},     // stdio
+		{Name: "a", URL: "https://x", Enabled: true},      // 纯 HTTP：合法
+		{Name: "b", URL: "https://y", Command: "also"},    // 双传输：URL 优先（sanitize 不拒绝，Sync 分派）
+		{Name: "c", Command: "stdio-only", Enabled: true}, // stdio
 	}
 	out := sanitizeMCPServers(in)
 	if len(out) != 3 {

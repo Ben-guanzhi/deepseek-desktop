@@ -687,7 +687,6 @@ func (c *ChatService) MergeWorktree(sessionID string) (string, error) {
 	return strings.TrimSpace(out), nil
 }
 
-
 // ── 持久化（跨重启恢复映射）──
 
 // worktreeStateKey app_config 中保存映射的键。

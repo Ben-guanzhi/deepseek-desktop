@@ -284,7 +284,7 @@ func collectObs(mu *sync.Mutex) (*[]ToolEvent, func(ToolEvent)) {
 
 // TestToolLoopHookBlocksCall HookToolCall block → 工具不执行、结果为阻止文本、仍发 start/end。
 func TestToolLoopHookBlocksCall(t *testing.T) {
-	resetMutationQueues()
+	mutationQueues.reset()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "blocked.txt")
 
@@ -307,7 +307,7 @@ func TestToolLoopHookBlocksCall(t *testing.T) {
 	}
 	var mu sync.Mutex
 	evs, obs := collectObs(&mu)
-	_, err := runToolLoopObserved(context.Background(), "", nil, nil, streamer,
+	_, err := runToolLoopObserved(context.Background(), "", nil, nil, nil, nil, nil, nil, nil, nil, nil, streamer,
 		func(_ context.Context, _, _ string) bool { return true }, dir, obs, hooks)
 	if err != nil {
 		t.Fatalf("runToolLoopObserved: %v", err)
@@ -336,7 +336,7 @@ func TestToolLoopHookBlocksCall(t *testing.T) {
 
 // TestToolLoopHookRewritesArgs HookToolCall 用 JSON 改写参数 → 工具按改写后的参数执行。
 func TestToolLoopHookRewritesArgs(t *testing.T) {
-	resetMutationQueues()
+	mutationQueues.reset()
 	dir := t.TempDir()
 	target := filepath.Join(dir, "rewritten.txt")
 
@@ -361,7 +361,7 @@ func TestToolLoopHookRewritesArgs(t *testing.T) {
 	}
 	var mu sync.Mutex
 	_, obs := collectObs(&mu)
-	_, err := runToolLoopObserved(context.Background(), "", nil, nil, streamer,
+	_, err := runToolLoopObserved(context.Background(), "", nil, nil, nil, nil, nil, nil, nil, nil, nil, streamer,
 		func(_ context.Context, _, _ string) bool { return true }, dir, obs, hooks)
 	if err != nil {
 		t.Fatalf("runToolLoopObserved: %v", err)
@@ -377,7 +377,7 @@ func TestToolLoopHookRewritesArgs(t *testing.T) {
 
 // TestToolLoopHookRewritesToolResult HookToolResult 改写返回给模型的文本。
 func TestToolLoopHookRewritesToolResult(t *testing.T) {
-	resetMutationQueues()
+	mutationQueues.reset()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "result.txt")
 	if err := os.WriteFile(path, []byte("real content\n"), 0o600); err != nil {
@@ -401,7 +401,7 @@ func TestToolLoopHookRewritesToolResult(t *testing.T) {
 	}
 	var mu sync.Mutex
 	_, obs := collectObs(&mu)
-	conv, err := runToolLoopObserved(context.Background(), "", nil, nil, streamer,
+	conv, err := runToolLoopObserved(context.Background(), "", nil, nil, nil, nil, nil, nil, nil, nil, nil, streamer,
 		func(_ context.Context, _, _ string) bool { return true }, dir, obs, hooks)
 	if err != nil {
 		t.Fatalf("runToolLoopObserved: %v", err)
@@ -422,7 +422,7 @@ func TestToolLoopHookRewritesToolResult(t *testing.T) {
 
 // TestToolLoopHookNoHooksUnchanged 无钩子时工具循环行为与之前一致。
 func TestToolLoopHookNoHooksUnchanged(t *testing.T) {
-	resetMutationQueues()
+	mutationQueues.reset()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "nohook.txt")
 
@@ -438,7 +438,7 @@ func TestToolLoopHookNoHooksUnchanged(t *testing.T) {
 	}
 	var mu sync.Mutex
 	_, obs := collectObs(&mu)
-	_, err := runToolLoopObserved(context.Background(), "", nil, nil, streamer,
+	_, err := runToolLoopObserved(context.Background(), "", nil, nil, nil, nil, nil, nil, nil, nil, nil, streamer,
 		func(_ context.Context, _, _ string) bool { return true }, dir, obs, nil)
 	if err != nil {
 		t.Fatalf("runToolLoopObserved: %v", err)
@@ -502,4 +502,3 @@ func TestCompactionHookRewritesSummary(t *testing.T) {
 		t.Fatalf("原始摘要不应出现: %q", after.Summary)
 	}
 }
-

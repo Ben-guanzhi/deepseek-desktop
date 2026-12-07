@@ -31,11 +31,16 @@ type mutationQueueEntry struct {
 	refs int
 }
 
-// mutationQueues 全局队列表。key 为规范化绝对路径。
-var mutationQueues = struct {
+// mutationQueueTable 每文件 mutation queue 的队列表（Phase 6 收编单例：
+// 可注册进 AppContext，经工具链透传，取代全局旁路）。
+type mutationQueueTable struct {
 	mu      sync.Mutex
 	entries map[string]*mutationQueueEntry
-}{entries: make(map[string]*mutationQueueEntry)}
+}
+
+// mutationQueues 全局队列表（作为 AppContext 注册的默认实例；测试与独立调用用）。
+// key 为规范化绝对路径。
+var mutationQueues = &mutationQueueTable{entries: make(map[string]*mutationQueueEntry)}
 
 // canonicalQueueKey 计算队列键：绝对路径 → realpath（存在时）
 // → 父目录 realpath + 文件名（新文件）→ 原绝对路径（兜底）。
@@ -66,27 +71,27 @@ func canonicalQueueKey(path string) string {
 }
 
 // acquireQueue 取得（必要时创建）指定 key 的队列条目并增加引用计数。
-func acquireQueue(key string) *mutationQueueEntry {
-	mutationQueues.mu.Lock()
-	defer mutationQueues.mu.Unlock()
-	entry, ok := mutationQueues.entries[key]
+func (t *mutationQueueTable) acquireQueue(key string) *mutationQueueEntry {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	entry, ok := t.entries[key]
 	if !ok {
 		entry = &mutationQueueEntry{sem: make(chan struct{}, 1)}
-		mutationQueues.entries[key] = entry
+		t.entries[key] = entry
 	}
 	entry.refs++
 	return entry
 }
 
 // releaseQueue 释放引用；最后一个使用者离开时删除条目，避免 map 无限增长。
-func releaseQueue(key string, entry *mutationQueueEntry) {
-	mutationQueues.mu.Lock()
-	defer mutationQueues.mu.Unlock()
+func (t *mutationQueueTable) releaseQueue(key string, entry *mutationQueueEntry) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	entry.refs--
 	if entry.refs <= 0 {
 		// 只有当表里仍是同一条目时才删除（防止被并发重建后误删新条目）
-		if cur, ok := mutationQueues.entries[key]; ok && cur == entry {
-			delete(mutationQueues.entries, key)
+		if cur, ok := t.entries[key]; ok && cur == entry {
+			delete(t.entries, key)
 		}
 	}
 }
@@ -99,13 +104,14 @@ func releaseQueue(key string, entry *mutationQueueEntry) {
 //   - fn panic 时闸门与引用计数都被释放（defer 保证），不会永久死锁
 //
 // path 为空时直接执行 fn（不进入队列）——无路径语义的工具无需串行化。
-func withFileMutationQueue(path string, fn func() error) error {
+// Phase 6：队列表经参数注入（取代全局旁路）。
+func (t *mutationQueueTable) withFileMutationQueue(path string, fn func() error) error {
 	key := canonicalQueueKey(path)
 	if key == "" {
 		return fn()
 	}
-	entry := acquireQueue(key)
-	defer releaseQueue(key, entry)
+	entry := t.acquireQueue(key)
+	defer t.releaseQueue(key, entry)
 
 	// 获取独占（容量 1 的信号量）；释放用 defer 保证 panic 路径也放行。
 	entry.sem <- struct{}{}
@@ -115,17 +121,26 @@ func withFileMutationQueue(path string, fn func() error) error {
 }
 
 // pendingQueueCount 返回当前活跃队列条目数（测试与诊断用）。
-func pendingQueueCount() int {
-	mutationQueues.mu.Lock()
-	defer mutationQueues.mu.Unlock()
-	return len(mutationQueues.entries)
+func (t *mutationQueueTable) pendingQueueCount() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return len(t.entries)
 }
 
 // resetMutationQueues 清空队列表（**仅供测试**在用例之间隔离状态）。
-func resetMutationQueues() {
-	mutationQueues.mu.Lock()
-	defer mutationQueues.mu.Unlock()
-	mutationQueues.entries = make(map[string]*mutationQueueEntry)
+func (t *mutationQueueTable) reset() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.entries = make(map[string]*mutationQueueEntry)
+}
+
+// mutationQueueFor 从工具执行选项解析队列表；未注入时回退到全局默认实例
+// （测试直接调用 exec* 时未走工具链透传）。
+func mutationQueueFor(o toolExecOpts) *mutationQueueTable {
+	if o.queues != nil {
+		return o.queues
+	}
+	return mutationQueues
 }
 
 // fileExists 判断路径是否存在（供队列键回退策略使用）。

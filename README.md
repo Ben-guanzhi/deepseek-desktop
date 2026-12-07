@@ -65,9 +65,21 @@
 - ✅ **超大工具输出落盘（P1-3 / P23）**：超限输出写盘 + 消息内附引用，避免撑爆上下文与渲染。
 - ✅ **托盘 + 全局快捷键**：托盘隐藏、`Ctrl+Alt+D` 唤出、Ctrl+N/K/,/Esc。
 
+## 架构（2026-12 重构：无头核心 + 可替换客户端）
+
+对照 [Pi SDK](PI_COMPARISON.md) 的架构重设计，已落地为「无头 Agent Core + 可替换客户端」：
+
+- **Agent Core（纯 Go，无 Wails 依赖）**：`AgentSession` 承载 run 循环，经四个核心接口与配套契约组装——`SessionStoreIface`（存储）、`ToolRegistry`（工具）、`ModelProvider`（模型）、`EventBus`（事件），外加 `PolicyLayer`（权限）与 `ResourceLoader`（资源发现 + 系统提示组装）。assistant 落库职责在核心（修复子代理无前端时结果为空的 P47）。
+- **客户端（可替换、语言无关）**：Wails UI（TS）是第一个客户端；`--mode rpc` 提供 stdio JSONL RPC（对齐 Pi RPC Commands），`-p "..."` 提供一次性 headless 打印。三者共用同一命令集/事件集。
+- **Extension Host（单一扩展点）**：进程内钩子、外部 stdio 插件、MCP 三类载体统一为 `Extension` 接口与一条分发管线（内置钩子 → 外部拦截器 → 插件 Block 覆盖一切）。
+- **ResourceLoader（系统提示组装单点）**：AGENTS.md / instruction globs / skills / prompt 模板收进单一接口，`SystemPrompt` 是组装唯一函数（P29/P41 类错误失去栖息地）。
+- **AppContext（组合根）**：组件经依赖声明 + Kahn 序卸载；`mcpSource` 等单例收编进上下文（详见 [COMPOSABILITY.md](COMPOSABILITY.md) §6）。
+
 ## 运行与构建
 
 **运行**：`go test ./...` / `go test -race ./...` / `go vet ./...` / `tsc --noEmit` / `vite build --mode production` / `go build -o deepseek-desktop.exe .`
+
+**无头运行**（Phase 3，不启动窗口）：`deepseek-desktop.exe --mode rpc`（stdio JSONL RPC，对齐 Pi RPC）；`deepseek-desktop.exe -p "问题"`（一次性提示，打印 assistant 结果）。数据目录仍走 `home.go`（可用 `DEEPSEEK_DESKTOP_HOME` 覆盖）。跨语言冒烟客户端见 `scripts/rpc_smoke.py`。
 
 **构建产物**：单 exe（当前 26,614,272 B，内嵌前端 bundle）；前端 644.35 kB JS + 1.06 kB CSS。
 
@@ -92,6 +104,8 @@
 | `diff_test.go` | Diff 视图与 tool_result 改写 |
 | `hooks_test.go` | 六个钩子点：阻止 / 参数改写 / 结果改写 |
 | `mutation_queue_test.go` | 每文件串行 + 跨文件并行 |
+| `rpc_test.go` | RPC 适配器（Phase 3）：JSONL 分帧、prompt 分派、事件流、核心落库、命令发现 |
+| `resourceloader_test.go` | ResourceLoader 契约（Phase 4）：useTools:false 时 AGENTS/globs 仍注入、组装顺序 |
 | `snapshots_test.go` / `timeline_test.go` | 快照、/undo /redo、撤销栈时间线 |
 | `worktree_test.go` | worktree 隔离 |
 | `mcp_test.go` / `gateway_test.go` / `plugins_test.go` / `hubservice` 相关 | MCP local、DSH 网关、插件市场、账号池 |
@@ -129,7 +143,7 @@
 
 - **远程 MCP**（OAuth / 资源 / 提示）未做；本地 stdio 子集已完成（P5-2）。
 - **LSP** 未做——OpenCode V2 自己也没有（官方 migrate-v1 明确不运行 language server），对标无意义。
-- **多端**（CLI/TUI/Mobile/Web/SDK）不做：会拆掉单进程 Wails 的优势，与「Windows 本地客户端」定位冲突。
+- **多端**（TUI/Mobile/Web/SDK 等完整客户端）不做：会拆掉单进程 Wails 的优势，与「Windows 本地客户端」定位冲突。**但已提供轻量无头客户端**：`--mode rpc`（stdio JSONL RPC）与 `-p`（一次性打印），供脚本/其他语言驱动核心（Phase 3）。
 - **自动更新**的签名机制已完成，但**证书与发布渠道属外部依赖**（默认关闭）。
 - **偶发测试失败**（约 1/114）**未定位**：`scripts/flake-hunt.ps1` 已就位，出现即自动留档。详见 `ANALYSIS.md` §P25。
 - **配置热重载**不做：每轮重读已等价（P3-3 验证过的取舍）。

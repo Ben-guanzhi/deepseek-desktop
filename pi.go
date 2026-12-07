@@ -5,14 +5,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"os/exec"
 	"path/filepath"
 	"strings"
-
-	"github.com/wailsapp/wails/v3/pkg/application"
 )
 
 // 可选的本机 Pi CLI 子进程集成（Phase 2）。
@@ -278,34 +275,21 @@ func truncatePiText(s string, max int) string {
 // streamViaPi 使用本机 Pi CLI 完成一轮对话（UsePiCLI 模式）。
 // Pi 自带模型配置与工具执行，不需要本应用的 DeepSeek API Key / 内置工具定义。
 // ctx 由 StopChat / 应用关闭取消，取消时 CommandContext 会杀死 Pi 子进程。
-func (c *ChatService) streamViaPi(ctx context.Context, app *application.App, settings Settings, messages []ChatMessage, workspacePath string) error {
+// onDelta 接收流式增量（delta / reasoning），由调用方（AgentSession）累积并经 EventBus 发出。
+func (c *ChatService) streamViaPi(ctx context.Context, settings Settings, messages []ChatMessage, workspacePath string, onDelta func(delta, reasoning string)) error {
 	bin, err := resolvePiBinary(settings.PiBinary)
 	if err != nil {
-		app.Event.Emit("chat:error", err.Error())
 		return err
 	}
 	prompt := buildPiPrompt(messages)
 	if strings.TrimSpace(prompt) == "" {
-		err := fmt.Errorf("消息内容为空")
-		app.Event.Emit("chat:error", err.Error())
-		return err
+		return fmt.Errorf("消息内容为空")
 	}
-	err = runPiStream(ctx, bin, prompt, workspacePath, func(ev piStreamEvent) {
+	return runPiStream(ctx, bin, prompt, workspacePath, func(ev piStreamEvent) {
 		if ev.Kind == piThinkingDelta {
-			app.Event.Emit("chat:reasoning", chatDelta{Delta: ev.Delta})
+			onDelta("", ev.Delta)
 			return
 		}
-		app.Event.Emit("chat:delta", chatDelta{Delta: ev.Delta})
+		onDelta(ev.Delta, "")
 	})
-	if err != nil {
-		if errors.Is(err, context.Canceled) {
-			// 用户主动停止：按正常结束处理，保留已生成的部分内容。
-			app.Event.Emit("chat:done", "")
-			return nil
-		}
-		app.Event.Emit("chat:error", err.Error())
-		return err
-	}
-	app.Event.Emit("chat:done", "")
-	return nil
 }

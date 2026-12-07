@@ -198,9 +198,9 @@ func TestGoalToolLifecycle(t *testing.T) {
 	armed := false
 	disarmed := false
 	o := toolExecOpts{
-		sessionID: sid,
-		store:     store,
-		armGoal:   func() { armed = true; disarmed = false },
+		sessionID:  sid,
+		store:      store,
+		armGoal:    func() { armed = true; disarmed = false },
 		disarmGoal: func() { disarmed = true; armed = false },
 	}
 

@@ -43,21 +43,21 @@ const (
 
 // StoredEntry 一条会话条目（对应 messages 表的一行，含树字段）。
 type StoredEntry struct {
-	ID          int64               `json:"id"`        // messages.id：稳定自增键，也是 FTS rowid
-	UID         string              `json:"uid"`       // 条目唯一标识，供 parent_id / target_id 引用
-	ParentID    string              `json:"parentId"`  // 父条目 uid；空串表示根
-	EntryType   string              `json:"entryType"` // message | context_edit | compaction | branch_summary
-	TargetID    string              `json:"targetId"`  // 仅 context_edit：被改写的消息 uid
-	Replacement *string             `json:"replacement"` // 仅 context_edit：nil = 从上下文省略
+	ID          int64   `json:"id"`          // messages.id：稳定自增键，也是 FTS rowid
+	UID         string  `json:"uid"`         // 条目唯一标识，供 parent_id / target_id 引用
+	ParentID    string  `json:"parentId"`    // 父条目 uid；空串表示根
+	EntryType   string  `json:"entryType"`   // message | context_edit | compaction | branch_summary
+	TargetID    string  `json:"targetId"`    // 仅 context_edit：被改写的消息 uid
+	Replacement *string `json:"replacement"` // 仅 context_edit：nil = 从上下文省略
 	// 仅 compaction：第一个被保留的条目 uid 与其之前的估算 token 数。
-	FirstKeptUID string `json:"firstKeptUID,omitempty"`
-	TokensBefore int    `json:"tokensBefore,omitempty"`
-	Role        string              `json:"role"`
-	Content     string              `json:"content"`
-	Reasoning   string              `json:"reasoning"`
-	Attachments []MessageAttachment `json:"attachments,omitempty"`
+	FirstKeptUID string              `json:"firstKeptUID,omitempty"`
+	TokensBefore int                 `json:"tokensBefore,omitempty"`
+	Role         string              `json:"role"`
+	Content      string              `json:"content"`
+	Reasoning    string              `json:"reasoning"`
+	Attachments  []MessageAttachment `json:"attachments,omitempty"`
 	// Diffs 本条消息期间的工具改动（P1-4）。
-	Diffs     []ToolDiff `json:"diffs,omitempty"`
+	Diffs []ToolDiff `json:"diffs,omitempty"`
 	// Usage 本条消息的 token 计量（P0-4）。
 	Usage     *usageInfo `json:"usage,omitempty"`
 	CreatedAt int64      `json:"createdAt"`

@@ -44,8 +44,9 @@ func normalizeTodoStatus(s string) string {
 
 // parseTodoItems 从工具参数解析清单。
 // 支持两种形态：
-//   1. items: [{text, status}] —— 推荐
-//   2. items: ["任务A", "任务B"] —— 简写（全部 pending）
+//  1. items: [{text, status}] —— 推荐
+//  2. items: ["任务A", "任务B"] —— 简写（全部 pending）
+//
 // 也容忍顶层把数组放在 "todos" / "tasks" 键下。
 func parseTodoItems(args map[string]any) ([]todoItem, error) {
 	raw, ok := args["items"]

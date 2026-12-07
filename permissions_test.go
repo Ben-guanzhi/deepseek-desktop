@@ -233,7 +233,7 @@ func TestPermPersistRoundTrip(t *testing.T) {
 		{Action: "shell", Resource: "git status *", Effect: "allow"},
 		{Action: "read", Resource: "*.env", Effect: "deny"},
 		{Action: "bogus", Resource: "x", Effect: "maybe"}, // 非法：effect
-		{Action: "", Resource: "y", Effect: "allow"},       // 非法：action
+		{Action: "", Resource: "y", Effect: "allow"},      // 非法：action
 	}); err != nil {
 		t.Fatalf("SetRules: %v", err)
 	}
@@ -273,10 +273,10 @@ func TestPermCorruptFileFallsBackToAsk(t *testing.T) {
 // TestShellScanSplitsAndDetects 复合命令拆分与危险构造检测。
 func TestShellScanSplitsAndDetects(t *testing.T) {
 	cases := []struct {
-		name      string
-		cmd       string
-		wantSubs  int
-		wantErr   bool
+		name     string
+		cmd      string
+		wantSubs int
+		wantErr  bool
 	}{
 		{"简单命令", "git status", 1, false},
 		{"&& 拆分", `git add . && git commit -m "x"`, 2, false},
@@ -323,9 +323,9 @@ func TestShellScanPowerShell(t *testing.T) {
 // TestShellScanFailClosed ⑦ 无法安全解析的命令必须报错（绝不放行）。
 func TestShellScanFailClosed(t *testing.T) {
 	for _, cmd := range []string{
-		`for %i in (1,2) do @echo %i`,   // cmd for 循环（动态）
-		`echo "mismatched 'quotes"`,     // 引号不闭合
-		`start /b calc`,                 // start 启动后台进程
+		`for %i in (1,2) do @echo %i`, // cmd for 循环（动态）
+		`echo "mismatched 'quotes"`,   // 引号不闭合
+		`start /b calc`,               // start 启动后台进程
 	} {
 		if _, err := scanShellCommand(cmd); err == nil {
 			t.Errorf("命令 %q 应 fail closed", cmd)

@@ -131,22 +131,57 @@ func (c *ChatService) driveGoalAfterSettled(sessionID string, emit func(kind, ms
 // goalFollowupDelay 续跑发起前的短延迟（让 settled 事件先落 UI）。
 const goalFollowupDelay = 300 * time.Millisecond
 
-// goalLifecycleRegistry 会话 → 工具生命周期回调（D1/D5）。
+// goalLifecycleTable 会话 → 工具生命周期回调（D1/D5）。
+// Phase 6 收编单例：可注册进 AppContext，经工具链透传，取代全局旁路。
 // runSingleTool 是包级函数不持有 ChatService；goal 的 arm/disarm 与
-// create_worktree 的执行需要 ChatService 能力，经此进程级注册表注入
-// （与 MCP source 同一模式：ChatService 注册，工具层读取）。
-//
-// createWorktree 的 workspacePath 用闭包捕获（registerGoalLifecycle 由
-// streamChat 每轮调用，workRoot 在调用点已知）——不用 context 传值。
-var goalLifecycleRegistry struct {
+// create_worktree 的执行需要 ChatService 能力，经此表注入（与 MCP source 同一模式）。
+type goalLifecycleTable struct {
 	mu sync.Mutex
 	m  map[string]*goalLifecycle
 }
 
+// goalLifecycleRegistry 全局默认实例（作为 AppContext 注册的默认值；测试用）。
+var goalLifecycleRegistry = &goalLifecycleTable{}
+
+// register 注册会话的工具生命周期回调（幂等覆盖）。
+func (t *goalLifecycleTable) register(sessionID string, lc *goalLifecycle) {
+	t.mu.Lock()
+	if t.m == nil {
+		t.m = map[string]*goalLifecycle{}
+	}
+	t.m[sessionID] = lc
+	t.mu.Unlock()
+}
+
+// unregister 注销会话（防 map 膨胀）。
+func (t *goalLifecycleTable) unregister(sessionID string) {
+	t.mu.Lock()
+	delete(t.m, sessionID)
+	t.mu.Unlock()
+}
+
+// lookup 工具层读取会话的回调（未注册返回 nil，工具调用安全降级）。
+func (t *goalLifecycleTable) lookup(sessionID string) *goalLifecycle {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.m[sessionID]
+}
+
+// keys 返回当前持有的会话键（清理枚举用）。
+func (t *goalLifecycleTable) keys() []string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	out := make([]string, 0, len(t.m))
+	for id := range t.m {
+		out = append(out, id)
+	}
+	return out
+}
+
 type goalLifecycle struct {
-	arm            func()
-	disarm         func()
-	createWorktree func() (WorktreeCreateResult, error)
+	arm             func()
+	disarm          func()
+	createWorktree  func() (WorktreeCreateResult, error)
 	setDeliverables func([]Deliverable)
 }
 
@@ -156,11 +191,7 @@ func (c *ChatService) registerGoalLifecycle(sessionID, workRoot string) {
 	if sessionID == "" {
 		return
 	}
-	goalLifecycleRegistry.mu.Lock()
-	if goalLifecycleRegistry.m == nil {
-		goalLifecycleRegistry.m = map[string]*goalLifecycle{}
-	}
-	goalLifecycleRegistry.m[sessionID] = &goalLifecycle{
+	c.goalLifecycles().register(sessionID, &goalLifecycle{
 		arm:            func() { c.ArmGoalForSession(sessionID) },
 		disarm:         func() { c.disarmGoal(sessionID) },
 		createWorktree: func() (WorktreeCreateResult, error) { return c.CreateWorktree(sessionID, workRoot) },
@@ -169,15 +200,12 @@ func (c *ChatService) registerGoalLifecycle(sessionID, workRoot string) {
 				_ = store.SetDeliverables(sessionID, items)
 			}
 		},
-	}
-	goalLifecycleRegistry.mu.Unlock()
+	})
 }
 
 // unregisterGoalLifecycle 会话结束时注销（防 map 膨胀）。
 func (c *ChatService) unregisterGoalLifecycle(sessionID string) {
-	goalLifecycleRegistry.mu.Lock()
-	delete(goalLifecycleRegistry.m, sessionID)
-	goalLifecycleRegistry.mu.Unlock()
+	c.goalLifecycles().unregister(sessionID)
 }
 
 // CleanupSessionRuntime 清理一个会话的全部**进程内存态**（审计 H1，2026-11-17）。
@@ -203,7 +231,7 @@ func (c *ChatService) CleanupSessionRuntime(sessionID string) {
 	// ③ read-before-edit 观察状态
 	clearObservations(sessionID)
 	// ④ 重复调用劝导窗口
-	clearRepeatTracker(sessionID)
+	c.repeatTracker().clear(sessionID)
 }
 
 // CleanupAllSessionRuntime 应用关闭时清理全部会话的进程内存态（审计 H3）。
@@ -221,12 +249,7 @@ func (c *ChatService) CleanupAllSessionRuntime() {
 	}
 	c.goalRoundMu.Unlock()
 
-	goalLifecycleRegistry.mu.Lock()
-	lifecycleIDs := make([]string, 0, len(goalLifecycleRegistry.m))
-	for id := range goalLifecycleRegistry.m {
-		lifecycleIDs = append(lifecycleIDs, id)
-	}
-	goalLifecycleRegistry.mu.Unlock()
+	lifecycleIDs := c.goalLifecycles().keys()
 
 	seen := map[string]bool{}
 	for _, id := range append(armedIDs, lifecycleIDs...) {
@@ -242,4 +265,13 @@ func lookupGoalLifecycle(sessionID string) *goalLifecycle {
 	goalLifecycleRegistry.mu.Lock()
 	defer goalLifecycleRegistry.mu.Unlock()
 	return goalLifecycleRegistry.m[sessionID]
+}
+
+// goalLifecycleFor 从工具执行选项解析 goal 生命周期表；未注入时回退到全局默认实例
+// （测试直接调用 exec* 时未走工具链透传）。
+func goalLifecycleFor(o toolExecOpts) *goalLifecycleTable {
+	if o.goalLifecycles != nil {
+		return o.goalLifecycles
+	}
+	return goalLifecycleRegistry
 }

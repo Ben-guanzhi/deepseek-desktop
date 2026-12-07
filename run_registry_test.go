@@ -307,8 +307,14 @@ func TestParallelSessionsStopOne(t *testing.T) {
 	errA := make(chan error, 1)
 	errB := make(chan error, 1)
 	wg.Add(2)
-	go func() { defer wg.Done(); errA <- cs.StreamChat(ids[0], []ChatMessage{{Role: "user", Content: "a"}}, "") }()
-	go func() { defer wg.Done(); errB <- cs.StreamChat(ids[1], []ChatMessage{{Role: "user", Content: "b"}}, "") }()
+	go func() {
+		defer wg.Done()
+		errA <- cs.StreamChat(ids[0], []ChatMessage{{Role: "user", Content: "a"}}, "")
+	}()
+	go func() {
+		defer wg.Done()
+		errB <- cs.StreamChat(ids[1], []ChatMessage{{Role: "user", Content: "b"}}, "")
+	}()
 
 	// 等两个都进入运行
 	deadline := time.Now().Add(2 * time.Second)

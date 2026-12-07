@@ -24,6 +24,19 @@ import (
 var assets embed.FS
 
 func main() {
+	// Phase 3：无头模式优先（--mode rpc / -p "..."），不启动 Wails 窗口。
+	if mode, printArg := parseHeadless(); mode == "rpc" {
+		if err := runRPC(); err != nil {
+			log.Fatal(err)
+		}
+		return
+	} else if printArg != "" {
+		if err := runPrint(printArg); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
+
 	app := NewApp()
 	app.Window.NewWithOptions(application.WebviewWindowOptions{
 		Title:     "deepseek-desktop",

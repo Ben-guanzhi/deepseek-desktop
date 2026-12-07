@@ -197,7 +197,7 @@ func TestExitPlanModeValidation(t *testing.T) {
 		"noHeading": "just some text without a heading",
 		"badPrefix": "##not-a-heading",
 	} {
-		_, err := execExitPlanMode(context.Background(), sid, store, ToolCall{
+		_, err := execExitPlanMode(context.Background(), sid, store, nil, ToolCall{
 			ID: "x", Name: "exit_plan_mode", Arguments: map[string]any{"plan": plan},
 		})
 		if err == nil {
@@ -216,7 +216,7 @@ func TestExitPlanModeRequiresPlanMode(t *testing.T) {
 	defer store.Close()
 	sid, _ := store.CreateSession()
 	// 未开启计划模式
-	_, err = execExitPlanMode(context.Background(), sid, store, ToolCall{
+	_, err = execExitPlanMode(context.Background(), sid, store, nil, ToolCall{
 		ID: "x", Name: "exit_plan_mode", Arguments: map[string]any{"plan": "# 计划\n\n步骤"},
 	})
 	if err == nil {
@@ -252,11 +252,11 @@ func TestExitPlanModeToolAdmittedOnlyWhenActive(t *testing.T) {
 // TestFirstMarkdownHeading 取第一个 # 标题。
 func TestFirstMarkdownHeading(t *testing.T) {
 	cases := map[string]string{
-		"# 标题\n\n正文":            "标题",
-		"前言\n\n## 第二个标题":         "第二个标题",
-		"   # 带前导空格（不算标题）":       "",
-		"没有标题":                  "",
-		"#no-space（不是标题）":       "",
+		"# 标题\n\n正文":       "标题",
+		"前言\n\n## 第二个标题":   "第二个标题",
+		"   # 带前导空格（不算标题）": "",
+		"没有标题":             "",
+		"#no-space（不是标题）":  "",
 	}
 	for in, want := range cases {
 		if got := firstMarkdownHeading(in); got != want {

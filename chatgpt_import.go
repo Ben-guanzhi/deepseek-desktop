@@ -47,20 +47,20 @@ type chatgptConversation struct {
 
 // chatgptNode mapping 节点。
 type chatgptNode struct {
-	ID      string           `json:"id"`
-	Parent  string           `json:"parent"`
+	ID       string          `json:"id"`
+	Parent   string          `json:"parent"`
 	Children []string        `json:"children"`
-	Message *chatgptMessage  `json:"message"`
+	Message  *chatgptMessage `json:"message"`
 }
 
 // chatgptMessage message 形态（宽松解析——content 用原始 JSON 二次处理）。
 type chatgptMessage struct {
-	ID         string `json:"id"`
-	Author     struct {
+	ID     string `json:"id"`
+	Author struct {
 		Role string `json:"role"`
 		Name string `json:"name"`
 	} `json:"author"`
-	CreateTime float64       `json:"create_time"`
+	CreateTime float64         `json:"create_time"`
 	Content    json.RawMessage `json:"content"`
 	Metadata   struct {
 		ModelSlug string `json:"model_slug"`
@@ -72,9 +72,9 @@ type chatgptMessage struct {
 
 // chatgptContent content 的结构化形态。
 type chatgptContent struct {
-	ContentType string        `json:"content_type"`
+	ContentType string            `json:"content_type"`
 	Parts       []json.RawMessage `json:"parts"`
-	Text        string        `json:"text"`
+	Text        string            `json:"text"`
 	Thoughts    []struct {
 		Summary string `json:"summary"`
 		Content string `json:"content"`
@@ -111,12 +111,12 @@ func parseChatgptExportFile(path string) ([]*parsedChatgptConversation, error) {
 
 // parsedChatgptConversation 与 parsedDshSession 同构（落库层复用）。
 type parsedChatgptConversation struct {
-	Title       string
-	Model       string
-	Messages    []importedMessagePair
-	FirstAt     int64
-	LastAt      int64
-	ConvID      string
+	Title        string
+	Model        string
+	Messages     []importedMessagePair
+	FirstAt      int64
+	LastAt       int64
+	ConvID       string
 	MessageCount int
 }
 
@@ -143,18 +143,18 @@ func parseChatgptConversation(c *chatgptConversation) *parsedChatgptConversation
 
 	// 沿主线折叠工具调用对
 	var pendingTool *struct {
-		Name    string
-		Args    string
-		At      float64
+		Name string
+		Args string
+		At   float64
 	}
 	flushTool := func(resultText string) {
 		if pendingTool == nil {
 			return
 		}
 		p.Messages = append(p.Messages, importedMessagePair{
-			Role: "assistant",
+			Role:    "assistant",
 			Content: fmt.Sprintf("[工具调用] %s(%s)", pendingTool.Name, summarizeArgs(pendingTool.Args)),
-			At: msFromUnixSec(pendingTool.At),
+			At:      msFromUnixSec(pendingTool.At),
 		})
 		if resultText != "" {
 			if len(resultText) > 8000 {
@@ -209,9 +209,9 @@ func parseChatgptConversation(c *chatgptConversation) *parsedChatgptConversation
 				// 前一个未闭合的工具调用先闭合（无结果）
 				flushTool("")
 				pendingTool = &struct {
-					Name    string
-					Args    string
-					At      float64
+					Name string
+					Args string
+					At   float64
 				}{m.Recipient, args, m.CreateTime}
 				continue
 			}
@@ -421,17 +421,16 @@ func importChatgptConversation(s *SessionStore, p *parsedChatgptConversation) (s
 	return newID, nil
 }
 
-
 // chatgptImportPreview ChatGPT 导入预览（与 dshImportPreview 对齐，独立类型避免绑定歧义）。
 type chatgptImportPreview struct {
-	Path         string `json:"path"`
-	Title        string `json:"title"`
-	MessageCount int    `json:"messageCount"`
-	FirstAt      int64  `json:"firstAt"`
-	LastAt       int64  `json:"lastAt"`
-	Model        string `json:"model,omitempty"`
+	Path           string `json:"path"`
+	Title          string `json:"title"`
+	MessageCount   int    `json:"messageCount"`
+	FirstAt        int64  `json:"firstAt"`
+	LastAt         int64  `json:"lastAt"`
+	Model          string `json:"model,omitempty"`
 	ConversationID string `json:"conversationId,omitempty"`
-	Error        string `json:"error,omitempty"`
+	Error          string `json:"error,omitempty"`
 }
 
 // ── Wails 绑定（T3）─────────────────────────────────────────────
@@ -479,7 +478,7 @@ func (s *SessionStore) ChatgptImportExecute(paths []string) dshImportResult {
 					continue
 				}
 				res.Skipped++
-				res.Errors = append(res.Errors, (c.Title+": "+err.Error()))
+				res.Errors = append(res.Errors, (c.Title + ": " + err.Error()))
 				continue
 			}
 			res.Imported++

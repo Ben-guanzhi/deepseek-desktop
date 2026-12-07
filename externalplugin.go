@@ -202,6 +202,42 @@ func (r *externalPluginRegistry) Shutdown() {
 	}
 }
 
+// dispatch 把事件发给所有订阅该钩子的启用插件（Extension Host 的统一拦截入口）。
+// 单插件失败只记日志（degrade-not-block）；任一插件 Block 即整体 Block。
+func (r *externalPluginRegistry) dispatch(ctx context.Context, name HookName, ev *HookEvent) HookOutcome {
+	plugins := r.enabledFor(name)
+	if len(plugins) == 0 {
+		return HookOutcome{}
+	}
+	wire := hookEventWire{
+		Name:              string(name),
+		SessionID:         ev.SessionID,
+		ToolName:          ev.ToolName,
+		ToolArgs:          ev.ToolArgs,
+		ToolResult:        ev.ToolResult,
+		PromptRole:        ev.PromptRole,
+		PromptContent:     ev.PromptContent,
+		CompactionPrompt:  ev.CompactionPrompt,
+		CompactionSummary: ev.CompactionSummary,
+	}
+	var final HookOutcome
+	for _, p := range plugins {
+		out, err := p.dispatch(ctx, wire)
+		if err != nil {
+			log.Printf("外部插件 %q 处理 %s 失败（已降级继续）: %v", p.cfg.Name, name, err)
+			continue
+		}
+		if out.Block {
+			log.Printf("外部插件 %q 阻止了 %s（tool=%s）", p.cfg.Name, name, ev.ToolName)
+			return HookOutcome{Block: true}
+		}
+		if out.Rewrite != "" {
+			final.Rewrite = out.Rewrite
+		}
+	}
+	return final
+}
+
 // sanitizeExternalPlugins 外部插件配置清洗（M1，对齐 sanitizeMCPServers）：
 // trim 字段、丢弃空名/空命令条目、同名**后者覆盖**（声明式「后写生效」，与
 // sanitizeMCPServers 一致）、Args/Env 去空白、Events 归一为已知钩子名（未知钩子

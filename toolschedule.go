@@ -17,9 +17,17 @@ import (
 	"time"
 )
 
+// schedulerFor 从工具执行选项解析调度器；未注入时回退到全局默认实例。
+func schedulerFor(o toolExecOpts) *Scheduler {
+	if o.scheduler != nil {
+		return o.scheduler
+	}
+	return scheduler
+}
+
 // execScheduleCreate schedule_create：登记一个到点触发的任务。
 func execScheduleCreate(ctx context.Context, call ToolCall, o toolExecOpts) (string, error) {
-	if scheduler == nil {
+	if schedulerFor(o) == nil {
 		return "", fmt.Errorf("定时任务不可用（调度器未启动）")
 	}
 	prompt := strings.TrimSpace(argString(call.Arguments, "prompt"))
@@ -66,11 +74,11 @@ func execScheduleCreate(ctx context.Context, call ToolCall, o toolExecOpts) (str
 	var maxRuns *int
 	maxRuns = numOpt("maxRuns")
 
-	id, err := scheduler.chat.CreateScheduledJob(o.sessionID, name, prompt, kind, hour, minute, interval, runAt, maxRuns)
+	id, err := schedulerFor(o).chat.CreateScheduledJob(o.sessionID, name, prompt, kind, hour, minute, interval, runAt, maxRuns)
 	if err != nil {
 		return "", err
 	}
-	jobs, _ := scheduler.chat.ListScheduledJobs()
+	jobs, _ := schedulerFor(o).chat.ListScheduledJobs()
 	var next string
 	for _, j := range jobs {
 		if j.ID == id {
@@ -83,10 +91,10 @@ func execScheduleCreate(ctx context.Context, call ToolCall, o toolExecOpts) (str
 
 // execScheduleList schedule_list：列出当前会话的全部任务（bounded）。
 func execScheduleList(ctx context.Context, call ToolCall, o toolExecOpts) (string, error) {
-	if scheduler == nil {
+	if schedulerFor(o) == nil {
 		return "", fmt.Errorf("定时任务不可用（调度器未启动）")
 	}
-	jobs, err := scheduler.chat.ListScheduledJobs()
+	jobs, err := schedulerFor(o).chat.ListScheduledJobs()
 	if err != nil {
 		return "", err
 	}
@@ -116,14 +124,14 @@ func execScheduleList(ctx context.Context, call ToolCall, o toolExecOpts) (strin
 
 // execScheduleCancel schedule_cancel：停用任务（保留记录）。
 func execScheduleCancel(ctx context.Context, call ToolCall, o toolExecOpts) (string, error) {
-	if scheduler == nil {
+	if schedulerFor(o) == nil {
 		return "", fmt.Errorf("定时任务不可用（调度器未启动）")
 	}
 	id := strings.TrimSpace(argString(call.Arguments, "id"))
 	if id == "" {
 		return "", fmt.Errorf("schedule_cancel 缺少 id 参数")
 	}
-	if err := scheduler.chat.CancelScheduledJob(id); err != nil {
+	if err := schedulerFor(o).chat.CancelScheduledJob(id); err != nil {
 		return "", err
 	}
 	return fmt.Sprintf("任务 %s 已停用（记录保留；schedule_resume 可重新启用）。", shortID(id)), nil
@@ -131,14 +139,14 @@ func execScheduleCancel(ctx context.Context, call ToolCall, o toolExecOpts) (str
 
 // execScheduleDelete schedule_delete：彻底删除任务。
 func execScheduleDelete(ctx context.Context, call ToolCall, o toolExecOpts) (string, error) {
-	if scheduler == nil {
+	if schedulerFor(o) == nil {
 		return "", fmt.Errorf("定时任务不可用（调度器未启动）")
 	}
 	id := strings.TrimSpace(argString(call.Arguments, "id"))
 	if id == "" {
 		return "", fmt.Errorf("schedule_delete 缺少 id 参数")
 	}
-	if err := scheduler.chat.DeleteScheduledJob(id); err != nil {
+	if err := schedulerFor(o).chat.DeleteScheduledJob(id); err != nil {
 		return "", err
 	}
 	return fmt.Sprintf("任务 %s 已删除。", shortID(id)), nil
@@ -146,14 +154,14 @@ func execScheduleDelete(ctx context.Context, call ToolCall, o toolExecOpts) (str
 
 // execScheduleResume schedule_resume：重新启用已停用的任务。
 func execScheduleResume(ctx context.Context, call ToolCall, o toolExecOpts) (string, error) {
-	if scheduler == nil {
+	if schedulerFor(o) == nil {
 		return "", fmt.Errorf("定时任务不可用（调度器未启动）")
 	}
 	id := strings.TrimSpace(argString(call.Arguments, "id"))
 	if id == "" {
 		return "", fmt.Errorf("schedule_resume 缺少 id 参数")
 	}
-	if err := scheduler.chat.ResumeScheduledJob(id); err != nil {
+	if err := schedulerFor(o).chat.ResumeScheduledJob(id); err != nil {
 		return "", err
 	}
 	return fmt.Sprintf("任务 %s 已重新启用。", shortID(id)), nil

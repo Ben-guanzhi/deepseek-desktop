@@ -51,6 +51,7 @@ func TestConfirmAlwaysRuleWritten(t *testing.T) {
 // 于是：
 //   - 无规则（ask）→ confirm 返回 false（等价于弹框后拒绝）；
 //   - 有 allow 规则   → confirm 返回 true，且**不可能**来自弹框（弹框恒 false）。
+//
 // 也就是说 true 只可能来自规则短路——这正是「总是允许后不再打扰用户」的核心承诺。
 func TestConfirmAllowShortCircuitsWithoutUI(t *testing.T) {
 	isolatedHome(t)

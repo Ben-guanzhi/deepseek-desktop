@@ -62,7 +62,7 @@ func TestSaveSettingsRoundTripNewFields(t *testing.T) {
 }
 
 // TestJSONRoundTripNewFields 直接验证 Settings JSON 编解码不含丢字段的口径分歧
-//（前端 SettingsModel 构造 → JSON → Go 解码的等价路径）。
+// （前端 SettingsModel 构造 → JSON → Go 解码的等价路径）。
 func TestJSONRoundTripNewFields(t *testing.T) {
 	src := `{"apiKey":"sk","model":"m","baseURL":"b","useGateway":false,
 		"compactionEnabled":true,

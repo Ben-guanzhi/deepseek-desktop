@@ -518,7 +518,7 @@ func TestTeamCreateToolReturnsConciseResult(t *testing.T) {
 	})
 	parent, _ := store.CreateSession()
 	out, err := execTeamCreate(context.Background(), ToolCall{Arguments: map[string]any{
-		"goal": "很长的共享目标",
+		"goal":  "很长的共享目标",
 		"tasks": []any{map[string]any{"label": "A", "prompt": "一个非常非常长的任务描述ABCDEFGHIJKLMNOPQRSTUVWXYZ"}},
 	}}, toolExecOpts{sessionID: parent})
 	if err != nil {

@@ -107,7 +107,7 @@ func execWrite(call ToolCall, confirm ConfirmFunc, workDir string, opts ...toolE
 		}
 	}
 	var oldText string
-	if err := withFileMutationQueue(path, func() error {
+	if err := mutationQueueFor(o).withFileMutationQueue(path, func() error {
 		if prev, rerr := os.ReadFile(path); rerr == nil {
 			oldText = string(prev)
 			// P2-2：在写入前记录前像（同一临界区，保证与写入原子对应）
@@ -172,7 +172,7 @@ func execWriteFileCompat(call ToolCall, confirm ConfirmFunc, workDir string, opt
 	}
 	// 读改写整体入队（P1-1）：否则两次并发替换会各读原文、互相覆盖。
 	var finalContent, prevContent string
-	if err := withFileMutationQueue(path, func() error {
+	if err := mutationQueueFor(o).withFileMutationQueue(path, func() error {
 		if prev, rerr := os.ReadFile(path); rerr == nil {
 			prevContent = string(prev)
 			if o.onSnapshot != nil {
@@ -301,7 +301,7 @@ func execEdit(call ToolCall, confirm ConfirmFunc, workDir string, opts ...toolEx
 	// 否则同一轮的两个 edit 会各自读到原文、各自计算、后写覆盖前写。
 	var summary string
 	var prevRaw, finalText string
-	err = withFileMutationQueue(path, func() error {
+	err = mutationQueueFor(o).withFileMutationQueue(path, func() error {
 		raw, rerr := os.ReadFile(path)
 		if rerr != nil {
 			return fmt.Errorf("Could not edit file: %s. %v.", path, rerr)
@@ -588,8 +588,8 @@ func (p *progressWriter) flush() {
 
 // limitedWriter 限制写入总量（超过后静默丢弃，保证命令不会因管道满而卡死）。
 type limitedWriter struct {
-	w      io.Writer
-	max    int
+	w       io.Writer
+	max     int
 	written int
 }
 

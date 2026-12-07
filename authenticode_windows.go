@@ -37,12 +37,12 @@ func verifyAuthenticode(path string) (bool, string) {
 		FilePath: pathPtr,
 	}
 	data := windows.WinTrustData{
-		Size:             uint32(unsafe.Sizeof(windows.WinTrustData{})),
-		UIChoice:         windows.WTD_UI_NONE,
-		RevocationChecks: windows.WTD_REVOKE_NONE,
-		UnionChoice:      windows.WTD_CHOICE_FILE,
+		Size:                            uint32(unsafe.Sizeof(windows.WinTrustData{})),
+		UIChoice:                        windows.WTD_UI_NONE,
+		RevocationChecks:                windows.WTD_REVOKE_NONE,
+		UnionChoice:                     windows.WTD_CHOICE_FILE,
 		FileOrCatalogOrBlobOrSgnrOrCert: unsafe.Pointer(&trustFile),
-		StateAction:      windows.WTD_STATEACTION_VERIFY,
+		StateAction:                     windows.WTD_STATEACTION_VERIFY,
 	}
 	verifyErr := windows.WinVerifyTrustEx(windows.InvalidHWND, &windows.WINTRUST_ACTION_GENERIC_VERIFY_V2, &data)
 	// 无论成功与否都要 CLOSE，释放 wintrust 的内部资源。

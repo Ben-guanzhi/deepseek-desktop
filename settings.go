@@ -202,12 +202,12 @@ func (s *SettingsService) load() {
 		RetryBaseDelayMs: defaultRetryBaseDelayMs,
 		// ACL 沙箱（A4）：默认关闭——它会挡住「往工作区外写」的合法命令，
 		// 由用户显式开启（与 SandboxAclEnabled 的注释一致）。
-		SandboxAclEnabled: false,
+		SandboxAclEnabled:      false,
 		PersistentShellEnabled: false,
-		CodeModeEnabled:       false,
-		SubagentEnabled:       false,
-		TeamEnabled:           false,
-		JobEnabled:            false,
+		CodeModeEnabled:        false,
+		SubagentEnabled:        false,
+		TeamEnabled:            false,
+		JobEnabled:             false,
 	}
 	// 让工具层立即拿到默认上限（同样不能等到读文件之后）。
 	SetToolOutputLimits(s.settings.ToolOutputMaxLines, s.settings.ToolOutputMaxBytes)

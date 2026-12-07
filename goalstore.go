@@ -33,12 +33,12 @@ const (
 
 // GoalAction update_goal 的动作枚举（对齐 DSH UPDATE_ACTIONS）。
 const (
-	GoalActionEdit    = "edit"
-	GoalActionPause   = "pause"
-	GoalActionResume  = "resume"
+	GoalActionEdit     = "edit"
+	GoalActionPause    = "pause"
+	GoalActionResume   = "resume"
 	GoalActionComplete = "complete"
-	GoalActionBlocked = "blocked"
-	GoalActionClear   = "clear"
+	GoalActionBlocked  = "blocked"
+	GoalActionClear    = "clear"
 )
 
 // defaultMaxGoalRounds 默认轮次上限（对齐 DSH 默认 256）。
@@ -48,7 +48,7 @@ const defaultMaxGoalRounds = 256
 type Goal struct {
 	GoalID        string `json:"goalId"`
 	Objective     string `json:"objective"`
-	Phase         string `json:"phase"`         // active | paused | blocked | complete
+	Phase         string `json:"phase"` // active | paused | blocked | complete
 	BlockedCode   string `json:"blockedCode,omitempty"`
 	BlockedReason string `json:"blockedReason,omitempty"`
 	Revision      int64  `json:"revision"`

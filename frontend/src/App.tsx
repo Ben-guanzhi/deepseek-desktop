@@ -1495,27 +1495,21 @@ function App() {
       setLastUsage(null)
     }
     if (!committed) return
-    try {
-      if (diffs.length > 0 || usage) {
-        await SessionStore.AppendMessageFull(sessionID, 'assistant', committed.content, committed.reasoning, [], diffs.length > 0 ? diffs as any : null, usage as any, false)
-        // 本地状态同步带上 diff/usage，避免要重载会话才看得到
-        if (sessionID === (currentIDRef.current ?? '')) {
-          setMessages((ms) => {
-            const idx = ms.length - 1
-            if (idx < 0 || ms[idx].role !== 'assistant') return ms
-            const copy = ms.slice()
-            copy[idx] = { ...copy[idx], diffs: diffs.length > 0 ? diffs : copy[idx].diffs, usage: usage ?? copy[idx].usage }
-            return copy
-          })
+    // Phase 2：assistant 落库已移回核心（AgentSession.Prompt 在 agent:settled 前
+    // 持久化，修复 P47 子代理无前端时结果为空）。前端只做渲染缓存：把 diff/usage
+    // 附到本地最后一条 assistant，不再调用 SessionStore 落库，避免重复持久化。
+    if (sessionID === (currentIDRef.current ?? '')) {
+      setMessages((ms) => {
+        const idx = ms.length - 1
+        if (idx < 0 || ms[idx].role !== 'assistant') return ms
+        const copy = ms.slice()
+        copy[idx] = {
+          ...copy[idx],
+          diffs: diffs.length > 0 ? diffs : copy[idx].diffs,
+          usage: usage ?? copy[idx].usage,
         }
-      } else {
-        await SessionStore.AppendMessage(sessionID, 'assistant', committed.content, committed.reasoning, false)
-      }
-    } catch (e) {
-      console.error('持久化助手回复失败', e)
-      if (sessionID === (currentIDRef.current ?? '')) {
-        setError(`回复未能保存：${String((e as any)?.message ?? e)}`)
-      }
+        return copy
+      })
     }
   }, [commitStream])
 
