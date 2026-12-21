@@ -6,6 +6,10 @@ deepseek-desktop.exe~
 frontend/node_modules/
 frontend/dist/
 frontend/coverage/
+# Wails writes generated bindings here on every `wails dev`/`build`, with a new
+# random suffix each run. Two of these directories were committed and then
+# deleted run after run, so `git status` never went clean.
+frontend/.bindings-tmp-*/
 
 # Agent working dirs
 .workbuddy/
