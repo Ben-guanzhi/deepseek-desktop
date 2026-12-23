@@ -4,7 +4,8 @@ deepseek-desktop.exe~
 
 # Frontend deps and build outputs
 frontend/node_modules/
-frontend/dist/
+frontend/dist/*
+!frontend/dist/.gitkeep
 frontend/coverage/
 # Wails writes generated bindings here on every `wails dev`/`build`, with a new
 # random suffix each run. Two of these directories were committed and then
