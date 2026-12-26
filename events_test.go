@@ -140,7 +140,7 @@ func TestToolLoopEmitsLifecycle(t *testing.T) {
 		}
 		return nil, true, nil
 	}
-	_, err := runToolLoopObserved(context.Background(), "", nil, nil, streamer,
+	_, err := runToolLoopObserved(context.Background(), "", nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, streamer,
 		func(_ context.Context, _, _ string) bool { return true }, "", obs, nil)
 	if err != nil {
 		t.Fatalf("runToolLoopObserved: %v", err)
@@ -212,7 +212,7 @@ func TestToolLoopEmitsEndOnRejection(t *testing.T) {
 		}
 		return nil, true, nil
 	}
-	if _, err := runToolLoopObserved(context.Background(), "", nil, nil, streamer,
+	if _, err := runToolLoopObserved(context.Background(), "", nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, streamer,
 		func(_ context.Context, _, _ string) bool { return false }, "", obs, nil); err != nil {
 		t.Fatalf("runToolLoopObserved: %v", err)
 	}
@@ -247,7 +247,7 @@ func TestToolLoopEmitsEndOnError(t *testing.T) {
 		}
 		return nil, true, nil
 	}
-	if _, err := runToolLoopObserved(context.Background(), "", nil, nil, streamer,
+	if _, err := runToolLoopObserved(context.Background(), "", nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, streamer,
 		func(_ context.Context, _, _ string) bool { return true }, t.TempDir(), obs, nil); err != nil {
 		t.Fatalf("runToolLoopObserved: %v", err)
 	}

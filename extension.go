@@ -62,6 +62,15 @@ func (h *ExtensionHost) Dispatch(ctx context.Context, name HookName, ev *HookEve
 		if o.Block {
 			out.Block = true
 			out.Rewrite = "" // Block 优先：改写无意义
+			if o.Err != nil || o.BlockReason != "" {
+				// 安全闸门的失败阻断原因优先保留（不被后续普通 Block 吞掉诊断信息）。
+				if out.Err == nil {
+					out.Err = o.Err
+				}
+				if out.BlockReason == "" {
+					out.BlockReason = o.BlockReason
+				}
+			}
 		} else if out.Rewrite == "" && o.Rewrite != "" {
 			out.Rewrite = o.Rewrite
 		}
@@ -109,7 +118,11 @@ func (e *hookExtension) Dispatch(ctx context.Context, name HookName, ev *HookEve
 	}
 	out, errs := e.r.Dispatch(ctx, name, ev)
 	for _, err := range errs {
-		log.Printf("内部钩子失败（%s，已降级继续）: %v", name, err)
+		if isSecurityGateHook(name) {
+			log.Printf("内部安全钩子失败（%s，fail-closed 阻断）: %v", name, err)
+		} else {
+			log.Printf("内部钩子失败（%s，fail-open 降级继续）: %v", name, err)
+		}
 	}
 	return out
 }

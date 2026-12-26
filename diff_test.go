@@ -222,7 +222,7 @@ func TestComputeDiffLongFileSmallEdit(t *testing.T) {
 
 // TestExecEditEmitsDiff ①（集成）edit 通过 onDiff 上报正确改动。
 func TestExecEditEmitsDiff(t *testing.T) {
-	resetMutationQueues()
+	mutationQueues.reset()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "code.go")
 	if err := os.WriteFile(path, []byte("package main\n\nvar a = 1\n"), 0o600); err != nil {
@@ -230,7 +230,7 @@ func TestExecEditEmitsDiff(t *testing.T) {
 	}
 	var got []ToolDiff
 	_, err := execEdit(ToolCall{Arguments: map[string]any{
-		"path": path,
+		"path":  path,
 		"edits": []any{map[string]any{"oldText": "var a = 1", "newText": "var a = 42"}},
 	}}, alwaysConfirm, dir, withDiffSink(func(d ToolDiff) { got = append(got, d) }))
 	if err != nil {
@@ -262,7 +262,7 @@ func TestExecEditEmitsDiff(t *testing.T) {
 
 // TestExecWriteEmitsDiffForNewFile ②（集成）write 新文件 → change=add。
 func TestExecWriteEmitsDiffForNewFile(t *testing.T) {
-	resetMutationQueues()
+	mutationQueues.reset()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "new.txt")
 	var got []ToolDiff
@@ -279,7 +279,7 @@ func TestExecWriteEmitsDiffForNewFile(t *testing.T) {
 
 // TestExecWriteNoDiffOnIdenticalContent ⑤ 内容未变 → 不回调。
 func TestExecWriteNoDiffOnIdenticalContent(t *testing.T) {
-	resetMutationQueues()
+	mutationQueues.reset()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "same.txt")
 	if err := os.WriteFile(path, []byte("stable\n"), 0o600); err != nil {
@@ -299,7 +299,7 @@ func TestExecWriteNoDiffOnIdenticalContent(t *testing.T) {
 
 // TestExecEditRejectedEmitsNoDiff 用户拒绝 → 无改动、无 diff。
 func TestExecEditRejectedEmitsNoDiff(t *testing.T) {
-	resetMutationQueues()
+	mutationQueues.reset()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "x.txt")
 	if err := os.WriteFile(path, []byte("a\n"), 0o600); err != nil {
@@ -325,7 +325,7 @@ func TestExecEditRejectedEmitsNoDiff(t *testing.T) {
 
 // TestToolLoopEmitsDiffEvent 事件：工具循环把 onDiff 翻译为 diff kind 的 ToolEvent。
 func TestToolLoopEmitsDiffEvent(t *testing.T) {
-	resetMutationQueues()
+	mutationQueues.reset()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "d.txt")
 	if err := os.WriteFile(path, []byte("old\n"), 0o600); err != nil {
@@ -348,7 +348,7 @@ func TestToolLoopEmitsDiffEvent(t *testing.T) {
 		}
 		return nil, true, nil
 	}
-	if _, err := runToolLoopObserved(context.Background(), "", nil, nil, streamer,
+	if _, err := runToolLoopObserved(context.Background(), "", nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, streamer,
 		func(_ context.Context, _, _ string) bool { return true }, dir, obs, nil); err != nil {
 		t.Fatalf("runToolLoopObserved: %v", err)
 	}

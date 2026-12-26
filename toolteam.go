@@ -70,8 +70,9 @@ func parseTeamTasks(raw any) ([]TeamTask, error) {
 
 // execTeamCreate team_create 工具：创建团队并立即返回 team ID。
 func execTeamCreate(ctx context.Context, call ToolCall, o toolExecOpts) (string, error) {
-	if teamHost == nil {
-		return "", fmt.Errorf("团队不可用（宿主未注册）")
+	host := teamHostFor(o)
+	if host == nil {
+		return "", unsupportedf("team", "团队不可用（宿主未注册）")
 	}
 	goal := strings.TrimSpace(argString(call.Arguments, "goal"))
 	if goal == "" {
@@ -81,7 +82,7 @@ func execTeamCreate(ctx context.Context, call ToolCall, o toolExecOpts) (string,
 	if err != nil {
 		return "", err
 	}
-	teamID, err := teamHost.CreateTeam(ctx, o.sessionID, goal, tasks)
+	teamID, err := host.CreateTeam(ctx, o.sessionID, goal, tasks)
 	if err != nil {
 		return "", err
 	}
@@ -93,14 +94,15 @@ func execTeamCreate(ctx context.Context, call ToolCall, o toolExecOpts) (string,
 
 // execTeamStatus team_status 工具：查团队进度。
 func execTeamStatus(ctx context.Context, call ToolCall, o toolExecOpts) (string, error) {
-	if teamHost == nil {
-		return "", fmt.Errorf("团队不可用（宿主未注册）")
+	host := teamHostFor(o)
+	if host == nil {
+		return "", unsupportedf("team", "团队不可用（宿主未注册）")
 	}
 	id := strings.TrimSpace(argString(call.Arguments, "id"))
 	if id == "" {
 		return "", fmt.Errorf("team_status 缺少 id 参数")
 	}
-	m, err := teamHost.TeamStatus(id)
+	m, err := host.TeamStatus(id)
 	if err != nil {
 		return "", err
 	}
@@ -109,14 +111,15 @@ func execTeamStatus(ctx context.Context, call ToolCall, o toolExecOpts) (string,
 
 // execTeamResults team_results 工具：取团队汇总。
 func execTeamResults(ctx context.Context, call ToolCall, o toolExecOpts) (string, error) {
-	if teamHost == nil {
-		return "", fmt.Errorf("团队不可用（宿主未注册）")
+	host := teamHostFor(o)
+	if host == nil {
+		return "", unsupportedf("team", "团队不可用（宿主未注册）")
 	}
 	id := strings.TrimSpace(argString(call.Arguments, "id"))
 	if id == "" {
 		return "", fmt.Errorf("team_results 缺少 id 参数")
 	}
-	m, err := teamHost.TeamResults(id)
+	m, err := host.TeamResults(id)
 	if err != nil {
 		return "", err
 	}
@@ -149,14 +152,15 @@ func execTeamResults(ctx context.Context, call ToolCall, o toolExecOpts) (string
 
 // execTeamCancel team_cancel 工具：取消团队。
 func execTeamCancel(ctx context.Context, call ToolCall, o toolExecOpts) (string, error) {
-	if teamHost == nil {
-		return "", fmt.Errorf("团队不可用（宿主未注册）")
+	host := teamHostFor(o)
+	if host == nil {
+		return "", unsupportedf("team", "团队不可用（宿主未注册）")
 	}
 	id := strings.TrimSpace(argString(call.Arguments, "id"))
 	if id == "" {
 		return "", fmt.Errorf("team_cancel 缺少 id 参数")
 	}
-	if err := teamHost.CancelTeam(id); err != nil {
+	if err := host.CancelTeam(id); err != nil {
 		return "", err
 	}
 	return fmt.Sprintf("团队 %s 已取消：运行中/等待中的成员已停止，已完成成员的结果保留。", id), nil

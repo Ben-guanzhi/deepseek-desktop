@@ -75,11 +75,30 @@ type ScheduledJob struct {
 type Scheduler struct {
 	mu      sync.Mutex
 	chat    *ChatService
+	clk     Clock // 可注入时钟（nil 时取 chat.clock() 或真实时钟）
 	stop    chan struct{}
 	stopped chan struct{}
 	started bool
 	// firstTickDone expireStale 只在启动后的第一次 tick 执行（审计 F2）
 	firstTickDone bool
+}
+
+func (s *Scheduler) clock() Clock {
+	if s.clk != nil {
+		return s.clk
+	}
+	if s.chat != nil {
+		return s.chat.clock()
+	}
+	return realClock{}
+}
+
+// WithClock 设置调度器时钟（测试用 SimulatedClock 驱动，生产返回原实例）。
+func (s *Scheduler) WithClock(clk Clock) *Scheduler {
+	if clk != nil {
+		s.clk = clk
+	}
+	return s
 }
 
 // scheduler 全局唯一调度器（main.go 注册；测试里可 NewScheduler 独立实例）。
@@ -130,13 +149,13 @@ func (s *Scheduler) loop() {
 	defer close(s.stopped)
 	// 启动即检查一次（补跑错过的作业）
 	s.tick()
-	t := time.NewTicker(schedulerTick)
+	t := s.clock().Ticker(schedulerTick)
 	defer t.Stop()
 	for {
 		select {
 		case <-s.stop:
 			return
-		case <-t.C:
+		case <-t.C():
 			s.tick()
 		}
 	}
@@ -155,7 +174,7 @@ func (s *Scheduler) tick() {
 	if err != nil {
 		return
 	}
-	now := time.Now().UnixMilli()
+	now := s.clock().Now().UnixMilli()
 	due, err := store.DueJobs(now)
 	if err != nil {
 		return
@@ -297,7 +316,7 @@ func (c *ChatService) CreateScheduledJob(ownerSessionID, name, prompt, kind stri
 	if err != nil {
 		return "", err
 	}
-	now := time.Now().UnixMilli()
+	now := c.clock().Now().UnixMilli()
 	next := nextRunFor(kind, hour, minute, intervalMinutes, runAtMs, time.UnixMilli(now))
 	job := ScheduledJob{
 		ID: id, OwnerSessionID: ownerSessionID, Name: strings.TrimSpace(name),
@@ -395,7 +414,7 @@ func (c *ChatService) ResumeScheduledJob(jobID string) error {
 	}
 	for _, j := range jobs {
 		if j.ID == jobID {
-			next := nextRunFor(j.Kind, j.Hour, j.Minute, j.IntervalMinutes, j.RunAtMs, time.Now())
+			next := nextRunFor(j.Kind, j.Hour, j.Minute, j.IntervalMinutes, j.RunAtMs, c.scheduler().clock().Now())
 			return store.RescheduleJob(jobID, next)
 		}
 	}

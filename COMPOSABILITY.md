@@ -23,7 +23,7 @@
 | **Independence**（§3.4，Def 42 / Theorem 47） | `IsIndependent(a, b)` | 声明式：P₁∩S₂=P₂∩S₁=⌀（witnessed key）。**逐边检查（2026-11-17 修正）**：任一方已注册且声明消费对方 key 即不独立——即使另一方尚未注册为组件；双方均未注册时回退 map 键隔离 |
 | **Component**（Def 48） | `component` 结构体 | `(key, dependsOn, dispose)` 三元组 |
 | **依赖拓扑序卸载**（Theorem 70） | `closeOrderLocked()` | Kahn 拓扑排序：consumer 先于 provider；依赖环使环上组件永久失活并报告（§6.5） |
-| **横切组合 / 右偏覆盖**（P5-1 钩子） | `HookRegistry`（`hooks.go`） | 同 name 多 handler 按注册序执行；首个 `Block` 即停（early cutoff）；最后一个非空 `Rewrite` 覆盖（Σinter 右偏）；handler 报错降级不阻断（partial application） |
+| **横切组合 / 右偏覆盖**（P5-1 钩子） | `HookRegistry`（`hooks.go`） | 同 name 多 handler 按注册序执行；首个 `Block` 即停（early cutoff）；最后一个非空 `Rewrite` 覆盖（Σinter 右偏）；handler 报错**按职责分类降级**：安全闸门 `HookToolCall` fail-closed（`Block=true` 并携带 `Err`/`BlockReason`），通知类钩子 fail-open 记日志继续 |
 | **声明式配置 + 进程级效应注入**（P5-2 MCP） | `MCPRegistry`（`mcp.go`） | 声明式 `[]MCPServerConfig` 驱动 stdio/HTTP 子进程生命周期；`MCPToolSource` 于 Phase 6 收编进 AppContext（key `mcpSource`），工具执行经 `toolExecOpts.mcpSource` 透传（`withMCPSource`），不再经 `GetMCPSource()` 全局旁路读取。**勘正（2026-11-17）**：原先的进程全局不是 Σinter——Σinter 是经 context 的读取时拦截（如 StreamChatScoped 的 settings 拦截）；Phase 6 已把该单例迁入 context，原文的类比属修辞 |
 | **Σiso 的文件系统维度**（P5-4 worktree） | `WorktreeRegistry`（`worktree.go`） | 隔离层从「上下文」延伸到「文件系统」：`resolveWorkRoot` 把工具工作根 / AGENTS.md 发现 / Pi cwd / 快照 containment 根统一切到独占 worktree；不支持时降级为恒等映射 |
 | **被签名的依赖声明**（P5-5 更新清单） | `internal/update`（`manifest.go`） | 更新清单用 Ed25519 签名、公钥内置 = provider 的可信来源被固定；下载地址写在被签名的清单里，消除「先下载再校验」的 TOCTOU 窗口；`UpdateService.ApplyDownloadedUpdate` 的「备份 ↔ 还原」是精确逆操作对 |
@@ -179,8 +179,8 @@ registry、`mutationQueues`、`settingsService.OnSave` 闭包是绕过 `AppConte
 | 单例 | 位置 | 状态（Phase 6） |
 |---|---|---|
 | `mcpSource` | `mcp.go`（`GetMCPSource`/`SetMCPSource`） | **已收编**：注册进 `AppContext`（key `mcpSource`），工具执行经 `toolExecOpts.mcpSource` 透传（`withMCPSource`），`ChatService.mcpSource()` 经 `GetTyped[MCPToolSource]` 解析——`GetTyped` 已有真实业务调用方 |
-| `subagentRegistry` | `subagent.go` | 待收编（方案 B 契约，本节固化） |
-| `teamRegistry` | `team.go` | 待收编（方案 B 契约，本节固化） |
+| `subagentRegistry`（及 `subagentHost` / settleHooks） | `subagent.go` | **实例表内宿主绑定**：宿主挂在 `subagentRegistryTable.host`（`NewChatService` 自动绑定所属实例），`teams` 配对表与终态 `hooks` 同存于表结构；工具执行经 `toolExecOpts.subagents` 透传，`subagentHostFor(o)` 优先取表内宿主，跨实例不串扰（包级 `subagentHost` 仅作未传表直调 `exec*` 的兼容回退） |
+| `teamRegistry` / `teamHost` | `team.go` | **随 `subagentRegistryTable.teams` 配对收编**：`ChatService.teams()` 经 `c.subagents().teamTable()` 解析；`teamHostFor(o)` 优先取表内宿主 |
 | `scheduler` | `scheduler.go` | **已收编**：`RegisterScheduler` 把调度器注册进 AppContext（key `scheduler`），schedule 工具经 `toolExecOpts.scheduler` 透传（`withScheduler`），`ChatService.scheduler()` 经 `GetTyped` 解析 |
 | `toolConfirmRegistry` | `tools.go` | **已收编**：命名类型 `toolConfirmTable` 注册进 AppContext（key `toolConfirms`），`confirmFuncCtx` 经 `requestToolConfirmCtx` 注入，`ChatService.toolConfirms()` 经 `GetTyped` 解析 |
 | `questionRegistry` | `toolquestion.go` | **已收编**：命名类型 `questionTable` 注册进 AppContext（key `questions`），`execQuestion` 经 `toolExecOpts.questions` 透传（`withQuestions`），`ChatService.questions()` 经 `GetTyped` 解析 |
@@ -189,6 +189,7 @@ registry、`mutationQueues`、`settingsService.OnSave` 闭包是绕过 `AppConte
 | `repeatTracker` | `repeatguard.go` | **已收编**：`repeatReminder` 注册进 AppContext（key `repeatTracker`），工具执行经 `toolExecOpts.repeat` 透传（`withRepeat`），`ChatService.repeatTracker()` 经 `GetTyped` 解析 |
 | `planReviewRegistry` | `planmode.go` | **已收编**：命名类型 `planReviewTable` 注册进 AppContext（key `planReviews`），`execExitPlanMode` 经 `toolExecOpts.planReviews` 透传（`withPlanReviews`），`ChatService.planReviews()` 经 `GetTyped` 解析 |
 | `settingsService.OnSave` 闭包 | `settings.go` | 待收编（方案 B 契约，本节固化） |
+| 时间源 `clock` | `clock.go`（`Clock` / `SimulatedClock`） | **可注入依赖**：`AppContext["clock"]` 或 `ChatService.clockFn` 提供时钟，重试退避（`withRetryClock`）与 `Scheduler`（`WithClock`）经接口读时/定时，测试用 `SimulatedClock.Advance` 确定性推进 |
 
 **契约约定**：上述未收编单例是显式声明的进程级注册表，不是隐式全局。它们的生命周期
 由 `ChatService.shutdown()` / 测试 `t.Cleanup` 统一管理；后续收编时，应把它们作为

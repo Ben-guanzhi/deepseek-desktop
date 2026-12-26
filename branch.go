@@ -71,23 +71,47 @@ func activeLeafUID(q rowQueryer, sessionID string) (string, error) {
 // uid 为空串表示「回到最后一条」（清除分支选择）。uid 必须属于该会话，
 // 否则报错——避免写进一个悬空引用让上下文永远构建失败。
 func (s *SessionStore) SetActiveLeaf(sessionID, uid string) error {
-	if strings.TrimSpace(uid) == "" {
-		_, err := s.db.Exec("UPDATE sessions SET active_leaf_uid=NULL, updated_at=? WHERE id=?",
-			time.Now().UnixMilli(), sessionID)
-		return err
-	}
-	var exists int
-	if err := s.db.QueryRow(
-		"SELECT COUNT(*) FROM messages WHERE session_id=? AND uid=?", sessionID, uid,
-	).Scan(&exists); err != nil {
-		return err
-	}
-	if exists == 0 {
-		return fmt.Errorf("条目 %s 不属于会话 %s", uid, sessionID)
-	}
-	_, err := s.db.Exec("UPDATE sessions SET active_leaf_uid=?, updated_at=? WHERE id=?",
-		uid, time.Now().UnixMilli(), sessionID)
-	return err
+	return s.SetActiveLeafIfRevision(sessionID, uid, nil, nil)
+}
+
+// SetActiveLeafIfRevision 带乐观并发 CAS 的活动叶子切换。
+func (s *SessionStore) SetActiveLeafIfRevision(sessionID, uid string, expectedRevision *int64, expectedNonce *string) error {
+	return s.withBusyRetry(func() error {
+		tx, err := s.db.Begin()
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		var curRev int64
+		var curNonce string
+		if err := tx.QueryRow("SELECT revision, nonce FROM sessions WHERE id=?", sessionID).Scan(&curRev, &curNonce); err != nil {
+			return err
+		}
+		if err := checkSessionCAS(sessionID, curRev, curNonce, expectedRevision, expectedNonce); err != nil {
+			return err
+		}
+		if strings.TrimSpace(uid) == "" {
+			if _, err := tx.Exec("UPDATE sessions SET active_leaf_uid=NULL, updated_at=? WHERE id=?",
+				time.Now().UnixMilli(), sessionID); err != nil {
+				return err
+			}
+			return tx.Commit()
+		}
+		var exists int
+		if err := tx.QueryRow(
+			"SELECT COUNT(*) FROM messages WHERE session_id=? AND uid=?", sessionID, uid,
+		).Scan(&exists); err != nil {
+			return err
+		}
+		if exists == 0 {
+			return fmt.Errorf("条目 %s 不属于会话 %s", uid, sessionID)
+		}
+		if _, err := tx.Exec("UPDATE sessions SET active_leaf_uid=?, updated_at=? WHERE id=?",
+			uid, time.Now().UnixMilli(), sessionID); err != nil {
+			return err
+		}
+		return tx.Commit()
+	})
 }
 
 // branchHeadline 取条目内容的首行作树节点摘要。

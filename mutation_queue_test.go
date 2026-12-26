@@ -313,7 +313,7 @@ func TestToolBatchParallel(t *testing.T) {
 	var mu sync.Mutex
 	seq := 0
 	start := time.Now()
-	results, err := executeToolBatch(context.Background(), "", nil, nil, nil, nil, nil, nil, nil, nil, calls,
+	results, err := executeToolBatch(context.Background(), "", nil, nil, nil, nil, nil, nil, nil, nil, nil, calls,
 		func(_ context.Context, _, _ string) bool { return true }, "",
 		func(ev ToolEvent) {
 			mu.Lock()
@@ -393,7 +393,7 @@ func TestToolBatchSingleCallInline(t *testing.T) {
 		Arguments: map[string]any{"path": path, "content": "hello"},
 	}}
 	seq := 0
-	results, err := executeToolBatch(context.Background(), "", nil, nil, nil, nil, nil, nil, nil, nil, calls,
+	results, err := executeToolBatch(context.Background(), "", nil, nil, nil, nil, nil, nil, nil, nil, nil, calls,
 		func(_ context.Context, _, _ string) bool { return true }, dir, func(ToolEvent) {}, &seq, nil, nil)
 	if err != nil {
 		t.Fatalf("executeToolBatch: %v", err)
@@ -413,7 +413,7 @@ func TestToolBatchRespectsContextCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	seq := 0
-	results, err := executeToolBatch(ctx, "", nil, nil, nil, nil, nil, nil, nil, nil, []*ToolCall{{ID: "c", Name: "bash", Arguments: map[string]any{"command": "echo hi"}}},
+	results, err := executeToolBatch(ctx, "", nil, nil, nil, nil, nil, nil, nil, nil, nil, []*ToolCall{{ID: "c", Name: "bash", Arguments: map[string]any{"command": "echo hi"}}},
 		func(_ context.Context, _, _ string) bool { return true }, "", func(ToolEvent) {}, &seq, nil, nil)
 	if err == nil {
 		t.Fatalf("已取消时应返回错误，实际 results=%+v", results)

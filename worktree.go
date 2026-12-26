@@ -86,6 +86,9 @@ type WorktreeCreateResult struct {
 	Created bool `json:"created"`
 	// Reason 未创建的原因说明（降级原因 / 复用原因）。
 	Reason string `json:"reason"`
+	// Code 结构化结果码：created | already_exists | unsupported_environment | unsupported_base | failed。
+	// 区分「幂等复用」与「环境不支持降级」与「参数不支持」，调用方不必解析中文 Reason。
+	Code string `json:"code,omitempty"`
 }
 
 // WorktreeStatus 隔离可用性状态（前端据此决定是否显示开关）。
@@ -328,20 +331,20 @@ func (r *WorktreeRegistry) CreateWorktree(ctx context.Context, sessionID, worksp
 		return WorktreeCreateResult{}, fmt.Errorf("会话 ID 为空")
 	}
 	if !gitAvailable() {
-		return WorktreeCreateResult{Created: false, Reason: "未检测到 Git，已跳过 worktree 隔离"}, nil
+		return WorktreeCreateResult{Created: false, Code: "unsupported_environment", Reason: "未检测到 Git，已跳过 worktree 隔离"}, nil
 	}
 	repoRoot, err := gitRepoRoot(workspacePath)
 	if err != nil {
-		return WorktreeCreateResult{Created: false, Reason: "当前工作区不是 Git 仓库，已跳过 worktree 隔离"}, nil
+		return WorktreeCreateResult{Created: false, Code: "unsupported_environment", Reason: "当前工作区不是 Git 仓库，已跳过 worktree 隔离"}, nil
 	}
 	if !gitHasCommits(repoRoot) {
-		return WorktreeCreateResult{Created: false, Reason: "仓库尚无提交（空仓库），无法创建 worktree，已跳过隔离"}, nil
+		return WorktreeCreateResult{Created: false, Code: "unsupported_environment", Reason: "仓库尚无提交（空仓库），无法创建 worktree，已跳过隔离"}, nil
 	}
 
 	// 已存在 → 幂等返回
 	if info, ok := r.Get(sessionID); ok {
 		if _, statErr := os.Stat(info.Path); statErr == nil {
-			return WorktreeCreateResult{Info: info, Created: false, Reason: "该会话已存在 worktree，直接复用"}, nil
+			return WorktreeCreateResult{Info: info, Created: false, Code: "already_exists", Reason: "该会话已存在 worktree，直接复用"}, nil
 		}
 		// 目录没了（用户手工删了）→ 清理映射后重建
 		r.Delete(sessionID)
@@ -386,7 +389,7 @@ func (r *WorktreeRegistry) CreateWorktree(ctx context.Context, sessionID, worksp
 		CreatedAtMs: time.Now().UnixMilli(),
 	}
 	r.Set(sessionID, info)
-	return WorktreeCreateResult{Info: info, Created: true}, nil
+	return WorktreeCreateResult{Info: info, Created: true, Code: "created"}, nil
 }
 
 // gitCurrentBranchOfHEAD 在 detached HEAD 时回退到 HEAD 指向的提交。

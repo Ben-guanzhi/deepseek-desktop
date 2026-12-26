@@ -203,12 +203,17 @@ func (r *externalPluginRegistry) Shutdown() {
 }
 
 // dispatch 把事件发给所有订阅该钩子的启用插件（Extension Host 的统一拦截入口）。
-// 单插件失败只记日志（degrade-not-block）；任一插件 Block 即整体 Block。
+// 失败策略按钩子职责分类：
+//   - 安全闸门（HookToolCall）：插件失败/超时/已自动停用 → fail-closed（Block=true 并记录原因）；
+//   - 非安全钩子（session_start/turn_end/tool_result/compaction/prompt）：fail-open 记日志继续。
+//
+// 用户显式配置 Enabled=false 的插件不在 enabledFor 列表中（尊重显式关闭意愿，不视为故障）。
 func (r *externalPluginRegistry) dispatch(ctx context.Context, name HookName, ev *HookEvent) HookOutcome {
 	plugins := r.enabledFor(name)
 	if len(plugins) == 0 {
 		return HookOutcome{}
 	}
+	security := isSecurityGateHook(name)
 	wire := hookEventWire{
 		Name:              string(name),
 		SessionID:         ev.SessionID,
@@ -222,14 +227,36 @@ func (r *externalPluginRegistry) dispatch(ctx context.Context, name HookName, ev
 	}
 	var final HookOutcome
 	for _, p := range plugins {
+		// 自动停用（连续失败达上限）的安全插件：它仍在 enabledFor 列表里但无法履职。
+		p.mu.Lock()
+		autoDisabled := p.disabled && !p.closed
+		p.mu.Unlock()
+		if autoDisabled {
+			if security {
+				reason := fmt.Sprintf("外部插件 %q 已自动停用（连续失败 %d 次），安全闸门 fail-closed 阻止工具执行", p.cfg.Name, pluginMaxFailures)
+				log.Printf("%s（%s）", reason, name)
+				return HookOutcome{Block: true, Disabled: true, BlockReason: reason, Err: errors.New(reason)}
+			}
+			continue
+		}
 		out, err := p.dispatch(ctx, wire)
 		if err != nil {
+			if security {
+				// 门卫自身异常时放行等于绕过安全检查：fail-closed 阻断并给模型可读原因。
+				log.Printf("外部插件 %q 处理安全钩子 %s 失败（fail-closed 阻断）: %v", p.cfg.Name, name, err)
+				return HookOutcome{
+					Block:       true,
+					Err:         err,
+					BlockReason: fmt.Sprintf("外部安全插件 %q 异常（%v），安全闸门按 fail-closed 阻止工具执行", p.cfg.Name, err),
+				}
+			}
 			log.Printf("外部插件 %q 处理 %s 失败（已降级继续）: %v", p.cfg.Name, name, err)
 			continue
 		}
 		if out.Block {
 			log.Printf("外部插件 %q 阻止了 %s（tool=%s）", p.cfg.Name, name, ev.ToolName)
-			return HookOutcome{Block: true}
+			out.BlockReason = strings.TrimSpace(out.BlockReason)
+			return out
 		}
 		if out.Rewrite != "" {
 			final.Rewrite = out.Rewrite

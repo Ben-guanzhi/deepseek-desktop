@@ -40,6 +40,11 @@ type Session struct {
 	// ParentSessionID 父会话（B2a subagent）：空串 = 顶层会话。
 	// 仅供导出/导入与 UI 展示；运行时状态在内存里。
 	ParentSessionID string `json:"parentSessionId,omitempty"`
+	// Revision / Nonce 乐观并发控制（schema v17）：每次元数据/消息/分支变更递增 revision
+	// 并刷新 nonce。RPC 客户端在 rename_session / set_active_leaf / undo_to 时携带
+	// expected_revision / expected_nonce 做 CAS，过期基线收到 SessionConflictError。
+	Revision int64  `json:"revision"`
+	Nonce    string `json:"nonce,omitempty"`
 }
 
 // Workspace 工作区：按磁盘目录组织的会话容器（参考 DSH workspace 模型）。
@@ -187,6 +192,9 @@ CREATE TABLE IF NOT EXISTS sessions (
     -- 子代理仍是**完整会话**（复用树/压缩/undo/权限全部基础设施），
     -- 只是多一条父子关系用于 UI 展示与结果回收。
     parent_session_id TEXT,
+    -- 乐观并发版本（v17）：由触发器自动维护，外部条件写同时核对。
+    revision   INTEGER NOT NULL DEFAULT 1,
+    nonce      TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );
@@ -337,6 +345,49 @@ CREATE TABLE IF NOT EXISTS session_deliverables (
 
 `
 
+// sessionRevisionTriggersSQL 会话乐观并发版本触发器（v17）：
+// 任何直连 SQL 或漏改路径只要改动会话元数据、消息增删，revision 必增、nonce 必刷新。
+// 触发器内 UPDATE 显式递增 revision，因此 WHEN 条件 NEW.revision = OLD.revision 阻断自触发，
+// 不依赖 PRAGMA recursive_triggers 的开关状态。
+const sessionRevisionTriggersSQL = `
+CREATE TRIGGER IF NOT EXISTS trg_sessions_insert_nonce
+AFTER INSERT ON sessions
+FOR EACH ROW
+WHEN NEW.nonce = ''
+BEGIN
+    UPDATE sessions SET nonce = lower(hex(randomblob(16))) WHERE id = NEW.id;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_sessions_meta_revision
+AFTER UPDATE ON sessions
+FOR EACH ROW
+WHEN NEW.revision = OLD.revision AND (
+    NEW.title IS NOT OLD.title OR
+    NEW.pinned IS NOT OLD.pinned OR
+    NEW.workspace_id IS NOT OLD.workspace_id OR
+    NEW.archived IS NOT OLD.archived OR
+    NEW.active_leaf_uid IS NOT OLD.active_leaf_uid OR
+    NEW.plan_mode IS NOT OLD.plan_mode OR
+    NEW.parent_session_id IS NOT OLD.parent_session_id
+)
+BEGIN
+    UPDATE sessions SET revision = OLD.revision + 1, nonce = lower(hex(randomblob(16))) WHERE id = NEW.id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_messages_insert_session_revision
+AFTER INSERT ON messages
+FOR EACH ROW
+BEGIN
+    UPDATE sessions SET revision = revision + 1, nonce = lower(hex(randomblob(16))) WHERE id = NEW.session_id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_messages_delete_session_revision
+AFTER DELETE ON messages
+FOR EACH ROW
+BEGIN
+    UPDATE sessions SET revision = revision + 1, nonce = lower(hex(randomblob(16))) WHERE id = OLD.session_id;
+END;
+`
+
 // currentSchemaVersion 当前数据库架构版本。未来结构变更时递增，并在此处添加对应的迁移逻辑。
 //   - v5（2026-11-09，ROADMAP P0-1）：messages 增加树字段 uid/parent_id/entry_type/target_id/replacement，
 //     支持会话分支与 append-only 的 context_edit 上下文改写。
@@ -349,7 +400,9 @@ CREATE TABLE IF NOT EXISTS session_deliverables (
 //     持久目标（objective/phase/blocked_code/blocked_reason/revision/rounds_done/max_rounds），
 //     对齐 DSH `dsh-goal`：跨 turn/resume/重启的记忆 + revision CAS + blocked 阶段。
 //     armed（自动续跑许可）是进程本地标志，不持久。
-const currentSchemaVersion = 16
+//   - v17（乐观并发控制）：sessions 增加 revision（单调递增）与 nonce（每次变更随机刷新），
+//     并建立 sessions 元数据与 messages 增删触发器自动维护版本；CAS 失败返回 SessionConflictError。
+const currentSchemaVersion = 17
 
 // ftsCreateSQL FTS5 全文搜索表（trigram 分词器，支持中英文子串搜索）。
 // 迁移时用于重建 FTS 表（v1→v2：unicode61 → trigram）。
@@ -436,6 +489,11 @@ func NewSessionStore() (*SessionStore, error) {
 	if err := s.initSchemaVersion(); err != nil {
 		_ = s.Close()
 		return nil, err
+	}
+	// v17 触发器必须在 revision/nonce 列就位后创建（旧库在 migrateSchema 中补列）。
+	if _, err := s.db.Exec(sessionRevisionTriggersSQL); err != nil {
+		_ = s.Close()
+		return nil, fmt.Errorf("创建会话乐观并发触发器失败: %w", err)
 	}
 	// 为历史条目补全树字段（幂等）。放在 initSchemaVersion 之后，
 	// 以覆盖「旧版 JSON 迁移写入的行没有 uid」这条路径（见 sessiontree.go）。
@@ -604,7 +662,7 @@ func (s *SessionStore) cleanupOldBackups(keep int) error {
 // 排序由 SQLite ORDER BY 完成（B+ 索引），替代原先的内存 sortSessions。
 func (s *SessionStore) ListSessions() ([]Session, error) {
 	rows, err := s.db.Query(`
-		SELECT id, title, pinned, workspace_id, archived, plan_mode, parent_session_id, created_at, updated_at
+		SELECT id, title, pinned, workspace_id, archived, plan_mode, parent_session_id, created_at, updated_at, revision, nonce
 		FROM sessions
 		ORDER BY archived ASC, pinned DESC, updated_at DESC, created_at DESC, id DESC
 	`)
@@ -627,14 +685,14 @@ func (s *SessionStore) ListSessions() ([]Session, error) {
 // includeArchived 为 false 时仅返回未归档会话（默认视图）；为 true 时包含归档会话。
 func (s *SessionStore) ListSessionsByWorkspace(workspaceID string, includeArchived bool) ([]Session, error) {
 	query := `
-		SELECT id, title, pinned, workspace_id, archived, plan_mode, parent_session_id, created_at, updated_at
+		SELECT id, title, pinned, workspace_id, archived, plan_mode, parent_session_id, created_at, updated_at, revision, nonce
 		FROM sessions
 		WHERE workspace_id=?
 		ORDER BY archived ASC, pinned DESC, updated_at DESC, created_at DESC, id DESC
 	`
 	if !includeArchived {
 		query = `
-			SELECT id, title, pinned, workspace_id, archived, plan_mode, parent_session_id, created_at, updated_at
+			SELECT id, title, pinned, workspace_id, archived, plan_mode, parent_session_id, created_at, updated_at, revision, nonce
 			FROM sessions
 			WHERE workspace_id=? AND archived=0
 			ORDER BY pinned DESC, updated_at DESC, created_at DESC, id DESC
@@ -656,12 +714,12 @@ func (s *SessionStore) ListSessionsByWorkspace(workspaceID string, includeArchiv
 	return sessions, rows.Err()
 }
 
-// scanSession 扫描一行会话（列顺序固定：id, title, pinned, workspace_id, archived, plan_mode, parent_session_id, created_at, updated_at）。
+// scanSession 扫描一行会话（列顺序固定：id, title, pinned, workspace_id, archived, plan_mode, parent_session_id, created_at, updated_at, revision, nonce）。
 func scanSession(rows *sql.Rows) (Session, error) {
 	var ses Session
 	var pinned, archived, planMode int
 	var wsID, parentID sql.NullString
-	if err := rows.Scan(&ses.ID, &ses.Title, &pinned, &wsID, &archived, &planMode, &parentID, &ses.CreatedAt, &ses.UpdatedAt); err != nil {
+	if err := rows.Scan(&ses.ID, &ses.Title, &pinned, &wsID, &archived, &planMode, &parentID, &ses.CreatedAt, &ses.UpdatedAt, &ses.Revision, &ses.Nonce); err != nil {
 		return ses, err
 	}
 	ses.Pinned = pinned == 1
@@ -696,7 +754,7 @@ func (s *SessionStore) CreateSessionInWorkspace(workspaceID string) (string, err
 	}
 	now := time.Now().UnixMilli()
 	if _, err := s.db.Exec(
-		"INSERT INTO sessions (id, title, pinned, workspace_id, archived, created_at, updated_at) VALUES (?, ?, 0, ?, 0, ?, ?)",
+		"INSERT INTO sessions (id, title, pinned, workspace_id, archived, nonce, created_at, updated_at) VALUES (?, ?, 0, ?, 0, lower(hex(randomblob(16))), ?, ?)",
 		id, "新对话", workspaceID, now, now,
 	); err != nil {
 		return "", err
@@ -878,8 +936,68 @@ func (s *SessionStore) TrimMessages(sessionID string, keep int) error {
 
 // RenameSession 修改会话标题。
 func (s *SessionStore) RenameSession(id, title string) error {
-	_, err := s.db.Exec("UPDATE sessions SET title=?, updated_at=? WHERE id=?", title, time.Now().UnixMilli(), id)
-	return err
+	return s.RenameSessionIfRevision(id, title, nil, nil)
+}
+
+// RenameSessionIfRevision 带乐观并发 CAS 的重命名：expectedRevision / expectedNonce 为 nil
+// 时不校验该项（兼容旧调用），非 nil 时在单事务内比对当前版本，不符返回 SessionConflictError。
+func (s *SessionStore) RenameSessionIfRevision(id, title string, expectedRevision *int64, expectedNonce *string) error {
+	return s.withBusyRetry(func() error {
+		tx, err := s.db.Begin()
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		var curRev int64
+		var curNonce string
+		if err := tx.QueryRow("SELECT revision, nonce FROM sessions WHERE id=?", id).Scan(&curRev, &curNonce); err != nil {
+			return err
+		}
+		if err := checkSessionCAS(id, curRev, curNonce, expectedRevision, expectedNonce); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("UPDATE sessions SET title=?, updated_at=? WHERE id=?", title, time.Now().UnixMilli(), id); err != nil {
+			return err
+		}
+		return tx.Commit()
+	})
+}
+
+// checkSessionCAS 在事务/写临界区内比对期望版本；不符返回 *SessionConflictError。
+func checkSessionCAS(sessionID string, curRev int64, curNonce string, expectedRevision *int64, expectedNonce *string) error {
+	if expectedRevision != nil && *expectedRevision != curRev {
+		return &SessionConflictError{
+			SessionID: sessionID, ExpectedRevision: *expectedRevision, CurrentRevision: curRev,
+			ExpectedNonce: derefStr(expectedNonce), CurrentNonce: curNonce,
+		}
+	}
+	if expectedNonce != nil && *expectedNonce != "" && *expectedNonce != curNonce {
+		return &SessionConflictError{
+			SessionID: sessionID, ExpectedRevision: curRev, CurrentRevision: curRev,
+			ExpectedNonce: *expectedNonce, CurrentNonce: curNonce,
+		}
+	}
+	return nil
+}
+
+func derefStr(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
+}
+
+// SessionCASMeta 会话当前乐观并发版本（供 RPC / 调用方读取基线）。
+type SessionCASMeta struct {
+	Revision int64  `json:"revision"`
+	Nonce    string `json:"nonce"`
+}
+
+// GetSessionRevision 读取会话当前 revision 与 nonce。
+func (s *SessionStore) GetSessionRevision(sessionID string) (SessionCASMeta, error) {
+	var m SessionCASMeta
+	err := s.db.QueryRow("SELECT revision, nonce FROM sessions WHERE id=?", sessionID).Scan(&m.Revision, &m.Nonce)
+	return m, err
 }
 
 // SetPinned 切换会话的置顶状态。
@@ -1245,6 +1363,10 @@ func (s *SessionStore) reopen() error {
 	if err := s.initSchemaVersion(); err != nil {
 		return err
 	}
+	// v17 乐观并发触发器同样需在恢复的备份上建立（备份内 DROP/重建表不会带出触发器）。
+	if _, err := s.db.Exec(sessionRevisionTriggersSQL); err != nil {
+		return fmt.Errorf("恢复后重建会话乐观并发触发器失败: %w", err)
+	}
 	// 恢复的备份可能来自 v4：补全树字段（幂等，见 sessiontree.go）。
 	if err := backfillEntryTree(db); err != nil {
 		return err
@@ -1467,9 +1589,9 @@ func (s *SessionStore) GetSession(sessionID string) (*Session, error) {
 	var pinned, archived, planMode int
 	var wsID, parentID, leafUID sql.NullString
 	err := s.db.QueryRow(
-		"SELECT id, title, pinned, workspace_id, archived, plan_mode, parent_session_id, created_at, updated_at, active_leaf_uid FROM sessions WHERE id=?",
+		"SELECT id, title, pinned, workspace_id, archived, plan_mode, parent_session_id, created_at, updated_at, active_leaf_uid, revision, nonce FROM sessions WHERE id=?",
 		sessionID,
-	).Scan(&ses.ID, &ses.Title, &pinned, &wsID, &archived, &planMode, &parentID, &ses.CreatedAt, &ses.UpdatedAt, &leafUID)
+	).Scan(&ses.ID, &ses.Title, &pinned, &wsID, &archived, &planMode, &parentID, &ses.CreatedAt, &ses.UpdatedAt, &leafUID, &ses.Revision, &ses.Nonce)
 	if err != nil {
 		return nil, err
 	}
@@ -1879,6 +2001,21 @@ func migrateSchemaTx(tx *sql.Tx, current int) error {
 		// 无列变更；迁移点显式保留（与 v10→v11 todos 同一处理），版本直接从 ≤13 跳到 15。
 		// v15→v16（D1）：session_goals 表由 schema 常量 CREATE TABLE IF NOT EXISTS 创建，
 		// 无列变更；显式迁移点。
+	}
+	if current < 17 {
+		if !columnExistsInTx(tx, "sessions", "revision") {
+			if _, err := tx.Exec("ALTER TABLE sessions ADD COLUMN revision INTEGER NOT NULL DEFAULT 1"); err != nil {
+				return err
+			}
+		}
+		if !columnExistsInTx(tx, "sessions", "nonce") {
+			if _, err := tx.Exec("ALTER TABLE sessions ADD COLUMN nonce TEXT NOT NULL DEFAULT ''"); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.Exec("UPDATE sessions SET nonce=lower(hex(randomblob(16))) WHERE nonce=''"); err != nil {
+			return err
+		}
 	}
 	return nil
 }

@@ -7,7 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"math/rand"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"os"
@@ -147,6 +147,42 @@ type ChatService struct {
 	// ext Extension Host（蓝图 Phase 5）：统一进程内钩子、外部插件、MCP 三类扩展
 	// 的拦截分发与生命周期。
 	ext *ExtensionHost
+
+	// clockFn 本服务使用的时钟（默认真实时钟；测试可注入 SimulatedClock）。
+	clockFn Clock
+
+	// approvalOverrideMu 保护 approvalOverride；非 nil 时替代 Wails 弹窗（如 RPC 双向审批桥）。
+	approvalOverrideMu sync.RWMutex
+	approvalOverride   func(ctx context.Context, sessionID, tool, detail, action, resource string) string
+}
+
+// setApprovalOverride 设置/清除工具审批回调（RPC 模式桥接 server_request 到客户端）。
+func (c *ChatService) setApprovalOverride(fn func(ctx context.Context, sessionID, tool, detail, action, resource string) string) {
+	c.approvalOverrideMu.Lock()
+	c.approvalOverride = fn
+	c.approvalOverrideMu.Unlock()
+}
+
+func (c *ChatService) getApprovalOverride() func(ctx context.Context, sessionID, tool, detail, action, resource string) string {
+	c.approvalOverrideMu.RLock()
+	defer c.approvalOverrideMu.RUnlock()
+	return c.approvalOverride
+}
+
+// clock 返回本服务时钟；未显式设置时优先读 AppContext["clock"]，否则回退真实时钟。
+func (c *ChatService) clock() Clock {
+	if c == nil {
+		return realClock{}
+	}
+	if c.clockFn != nil {
+		return c.clockFn
+	}
+	if c.ctx != nil {
+		if clk, ok := GetTyped[Clock](c.ctx, "clock"); ok && clk != nil {
+			return clk
+		}
+	}
+	return realClock{}
 }
 
 // NewChatService 创建服务：声明对 "settings" / "sessionStore" 的依赖，通过上下文解析。
@@ -183,7 +219,15 @@ func NewChatService(ctx *AppContext) *ChatService {
 		ctx.Set("planReviews", planReviewRegistry)
 		ctx.Set("toolConfirms", toolConfirmRegistry)
 		ctx.Set("questions", questionRegistry)
-		ctx.Set("subagents", subagentRegistry)
+		// 子代理/团队运行时表：若外部预置了自定义实例（测试隔离用）则复用，
+		// 否则默认注册包级默认表（与既有直接引用默认表的测试兼容）。
+		tbl, ok := GetTyped[*subagentRegistryTable](ctx, "subagents")
+		if !ok || tbl == nil {
+			tbl = subagentRegistry
+			ctx.Set("subagents", tbl)
+		}
+		tbl.setHost(c)
+		tbl.teamTable() // 确保 teams 配对表非 nil
 	}
 	if len(c.mcp.Configs()) > 0 {
 		syncCtx, cancel := context.WithTimeout(context.Background(), mcpInitializeTimeout+time.Second)
@@ -725,7 +769,12 @@ func (c *ChatService) confirmFuncCtx() ConfirmFuncCtx {
 		if err := ctx.Err(); err != nil {
 			return false
 		}
-		choice := requestToolConfirmCtx(ctx, c.toolConfirms(), tool, detail, c.currentSession(), action, resource)
+		var choice string
+		if ov := c.getApprovalOverride(); ov != nil {
+			choice = ov(ctx, c.currentSession(), tool, detail, action, resource)
+		} else {
+			choice = requestToolConfirmCtx(ctx, c.toolConfirms(), tool, detail, c.currentSession(), action, resource)
+		}
 		switch choice {
 		case "always":
 			// 持久化 allow：对整条命令的每个子命令都记一条（下次免弹）
@@ -1114,7 +1163,13 @@ func runToolLoopObserved(ctx context.Context, sessionID string, store *SessionSt
 				ev := &HookEvent{ToolName: tc.Name, ToolArgs: tc.Arguments}
 				out := hooks(ctx, HookToolCall, ev)
 				if out.Block {
+					// 显式 Block 保持默认文案；fail-closed / 带原因 Block 把原因透出给模型。
 					blocked[tc.ID] = "工具调用被内部钩子阻止"
+					if out.BlockReason != "" {
+						blocked[tc.ID] = "工具调用被安全钩子阻止：" + out.BlockReason
+					} else if out.Err != nil {
+						blocked[tc.ID] = "工具调用被安全钩子阻止（fail-closed）：" + out.Err.Error()
+					}
 					continue
 				}
 				if out.Rewrite != "" {
@@ -1630,9 +1685,34 @@ func retryDelay(attempt, baseDelayMs int) time.Duration {
 			break
 		}
 	}
-	// full jitter：[0, d] 均匀分布（math/rand 无需显式种子，Go 1.20+ 自动随机化）
-	j := rand.Int63n(int64(d) + 1)
+	// full jitter：[0, d] 均匀分布
+	j := rand.Int64N(int64(d) + 1)
 	return time.Duration(j)
+}
+
+// retryDelayWithRand 同 retryDelay，但随机源可注入（SimulatedClock 提供确定性随机序列）。
+func retryDelayWithRand(attempt, baseDelayMs int, randFloat func() float64) time.Duration {
+	if baseDelayMs <= 0 {
+		baseDelayMs = defaultRetryBaseDelayMs
+	}
+	d := time.Duration(baseDelayMs) * time.Millisecond
+	for range attempt {
+		d *= 2
+		if d > retryMaxDelay {
+			d = retryMaxDelay
+			break
+		}
+	}
+	if randFloat == nil {
+		randFloat = func() float64 { return rand.Float64() }
+	}
+	f := randFloat()
+	if f < 0 {
+		f = 0
+	} else if f >= 1 {
+		f = 0.999999999
+	}
+	return time.Duration(f * float64(d+1))
 }
 
 // retryState 一轮对话的重试计数（跨「首轮 / 溢出恢复重跑」共享）。
@@ -1649,6 +1729,22 @@ type retryState struct {
 //  2. 只重试 isRetryableError 认定的错误（尚未流式输出的 429/5xx 与建连失败）。
 //
 // app 为 nil（测试）时静默退避。
+type retryTuning struct {
+	clk      Clock
+	randFunc func() float64
+}
+
+// retryOpt 注入重试退避的时钟与随机源（默认真实时钟 + 全局 rand.Float64）。
+type retryOpt func(*retryTuning)
+
+func withRetryClock(clk Clock) retryOpt {
+	return func(t *retryTuning) { t.clk = clk }
+}
+
+func withRetryRand(fn func() float64) retryOpt {
+	return func(t *retryTuning) { t.randFunc = fn }
+}
+
 func runTurnWithRetry(
 	ctx context.Context,
 	run func() error,
@@ -1656,7 +1752,15 @@ func runTurnWithRetry(
 	settings Settings,
 	bus EventBus,
 	sessionID string,
+	opts ...retryOpt,
 ) error {
+	tuning := retryTuning{clk: realClock{}, randFunc: func() float64 { return rand.Float64() }}
+	for _, opt := range opts {
+		opt(&tuning)
+	}
+	if tuning.clk == nil {
+		tuning.clk = realClock{}
+	}
 	for {
 		err := run()
 		if err == nil {
@@ -1666,7 +1770,7 @@ func runTurnWithRetry(
 			st.toolsRun > 0 || st.attempts >= settings.RetryMaxAttempts {
 			return err
 		}
-		delay := retryDelay(st.attempts, settings.RetryBaseDelayMs)
+		delay := retryDelayWithRand(st.attempts, settings.RetryBaseDelayMs, tuning.randFunc)
 		log.Printf("请求失败，%s 后自动重试（第 %d/%d 次）: %v",
 			delay, st.attempts+1, settings.RetryMaxAttempts, err)
 		if bus != nil && sessionID != "" {
@@ -1678,9 +1782,12 @@ func runTurnWithRetry(
 				Reason:      err.Error(),
 			}})
 		}
+		timer := tuning.clk.Timer(delay)
 		select {
-		case <-time.After(delay):
+		case <-timer.C():
+			timer.Stop()
 		case <-ctx.Done():
+			timer.Stop()
 			return ctx.Err()
 		}
 		st.attempts++

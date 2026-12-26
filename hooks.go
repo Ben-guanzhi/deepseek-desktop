@@ -10,8 +10,12 @@ package main
 // 与 Context Paradigm 的对应（论文 §3.2）：
 //   - 钩子是**横切关注点**，不改变组件职责边界；
 //   - 钩子注册是**声明式**的（name + handler），由注册表统一调度；
-//   - 钩子失败**降级不阻断**：除非 handler 显式 Block，否则错误只记日志，
-//     主流程照常执行（与 compaction 失败降级策略一致）。
+//   - 钩子失败**按职责分类降级**（借鉴 K8s admission webhook 的 failurePolicy
+//     与 OpenPolicyAgent 的「安全闸门 fail-closed，通知审计 fail-open」）：
+//       · 安全拦截点（HookToolCall）：handler 失败/超时 → fail-closed 阻止工具执行，
+//         并在 HookOutcome.Err / BlockReason 中记录阻断原因，绝不在门卫失灵时裸奔；
+//       · 非安全/通知类钩子（session_start/turn_end/tool_result/compaction/prompt）：
+//         fail-open 记日志继续主流程（与 compaction 失败降级策略一致）。
 
 import (
 	"context"
@@ -63,8 +67,19 @@ type HookOutcome struct {
 	Block bool
 	// Rewrite 非空时替换对应文本（工具参数为 JSON 文本；工具结果/提示为消息文本）。
 	Rewrite string
-	// Err 非 nil 时钩子执行失败；主流程记录日志后继续（除非 Block 已生效）。
+	// Err 非 nil 时钩子执行失败。非安全钩子仅记录日志继续；安全钩子（HookToolCall）
+	// 触发 fail-closed（Block=true 且 Err 保留具体原因）。
 	Err error
+	// BlockReason 非空时作为阻止工具执行的原因返回给模型（空则沿用默认阻止文案）。
+	BlockReason string
+	// Disabled 标记该结果源于「已停用的安全插件」（区别于 handler 主动 Block）。
+	Disabled bool
+}
+
+// isSecurityGateHook 判断钩子是否为安全拦截闸门（门卫）。
+// 只有 tool_call 在副作用发生之前决定是否放行；其余钩子只影响上下文/结果文本或仅做审计通知。
+func isSecurityGateHook(name HookName) bool {
+	return name == HookToolCall
 }
 
 // HookHandler 钩子处理函数。
@@ -159,8 +174,9 @@ func (r *HookRegistry) List() []Hook {
 //
 // 返回聚合结果：任一钩子 Block=true 则聚合 Block=true（首个即停）；
 // Rewrite 取**最后一个**非空的 handler 结果（后注册者覆盖先注册者，
-// 与 Σinter 右偏覆盖一致）。handler 返回的 error 被收集到 errs，
-// 但**不中断**后续 handler 与主流程（降级不阻断）。
+// 与 Σinter 右偏覆盖一致）。handler 返回的 error 被收集到 errs：
+// 非安全钩子出错不中断后续 handler 与主流程（fail-open）；
+// 安全闸门（HookToolCall）出错立即 fail-closed（out.Block=true, out.Err=错误）。
 func (r *HookRegistry) Dispatch(ctx context.Context, name HookName, ev *HookEvent) (HookOutcome, []error) {
 	r.mu.RLock()
 	list := append([]Hook(nil), r.hooks[name]...)
@@ -170,6 +186,7 @@ func (r *HookRegistry) Dispatch(ctx context.Context, name HookName, ev *HookEven
 		out  HookOutcome
 		errs []error
 	)
+	security := isSecurityGateHook(name)
 	for _, h := range list {
 		if h.Disabled || h.Handler == nil {
 			continue
@@ -179,15 +196,24 @@ func (r *HookRegistry) Dispatch(ctx context.Context, name HookName, ev *HookEven
 			break
 		}
 		res, err := h.Handler(ctx, ev)
-		if err != nil {
-			errs = append(errs, fmt.Errorf("hook %s/%s: %w", h.ID, name, err))
-			continue
+		if err == nil {
+			err = res.Err
 		}
-		if res.Err != nil {
-			errs = append(errs, fmt.Errorf("hook %s/%s: %w", h.ID, name, res.Err))
+		if err != nil {
+			wrapped := fmt.Errorf("hook %s/%s: %w", h.ID, name, err)
+			errs = append(errs, wrapped)
+			if security {
+				out.Block = true
+				out.Err = wrapped
+				out.BlockReason = wrapped.Error()
+				break
+			}
 		}
 		if res.Block {
 			out.Block = true
+			if res.BlockReason != "" {
+				out.BlockReason = res.BlockReason
+			}
 		}
 		if res.Rewrite != "" {
 			out.Rewrite = res.Rewrite

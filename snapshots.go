@@ -876,12 +876,27 @@ func (c *ChatService) UndoPreview(sessionID string, keep int) (UndoPreview, erro
 // 检查与执行之间 streamChat 的 Begin 可插入（用户同时点「发送」与「回滚」），
 // 回滚会与工具执行竞争；现在回滚全程持有会话互斥标记，Begin 双向拒绝。
 func (c *ChatService) UndoTo(sessionID string, keep int) (UndoResult, error) {
+	return c.UndoToIfRevision(sessionID, keep, nil, nil)
+}
+
+// UndoToIfRevision 带乐观并发 CAS 的回滚：在暂停会话运行的同一临界区内先核对
+// expected_revision / expected_nonce 再执行 undoTo，避免「检查后到执行前」窗口被新消息插入。
+func (c *ChatService) UndoToIfRevision(sessionID string, keep int, expectedRevision *int64, expectedNonce *string) (UndoResult, error) {
 	st, err := c.sessionStore()
 	if err != nil {
 		return UndoResult{}, err
 	}
 	var result UndoResult
 	err = c.runs.WithSessionSuspended(sessionID, func() error {
+		if expectedRevision != nil || (expectedNonce != nil && *expectedNonce != "") {
+			meta, cerr := st.GetSessionRevision(sessionID)
+			if cerr != nil {
+				return cerr
+			}
+			if cerr := checkSessionCAS(sessionID, meta.Revision, meta.Nonce, expectedRevision, expectedNonce); cerr != nil {
+				return cerr
+			}
+		}
 		var innerErr error
 		result, innerErr = st.undoTo(sessionID, keep)
 		return innerErr

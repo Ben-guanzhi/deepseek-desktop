@@ -21,7 +21,8 @@
 | **事务原子性**（ch06） | `AppendMessage`/`BatchAppendMessage` 单事务 | 写消息+更新会话+FTS 同步同一事务 |
 | **B+ 树索引**（ch04） | `idx_messages_session(session_id, id)`、主键 | `GetMessages` O(log N) 定位 + 顺序扫 |
 | **全文搜索**（ch04/ch12） | FTS5 `trigram` 分词器 | 中英文**子串**匹配；≥3 字符走索引，<3 字符 LIKE 回退 |
-| **架构演进**（ch07 目录管理） | `schema_version` + `migrateSchema` | v1→v2：unicode61 → trigram，重建并重灌 FTS |
+| **架构演进**（ch07 目录管理） | `schema_version` + `migrateSchema` | v1→v2：unicode61 → trigram，重建并重灌 FTS；v17 增加乐观并发版本（见下） |
+| **乐观并发控制 / MVCC 版本令牌**（ch02/ch08 事务并发） | `sessions.revision` + `sessions.nonce`（schema **v17**）+ `sessionRevisionTriggersSQL`（`trg_sessions_insert_nonce`、`trg_sessions_meta_revision`、`trg_messages_insert_session_revision`、`trg_messages_delete_session_revision`） | 任何元数据更新或消息增删（含绕过应用层直连 SQL）自动 `revision+1` 并刷新 `nonce`；`RenameSessionIfRevision` / `SetActiveLeafIfRevision` / `UndoToIfRevision` 在事务内比对 `expected_revision`/`expected_nonce`，不符返回 `*SessionConflictError`（RPC `code="revision_conflict"`）。v16→v17 迁移在加列后建触发器，`RestoreFromBackup`/`reopen` 同样补建触发器 |
 | **备份/恢复**（ch07 实用工具） | `CreateBackup`（VACUUM INTO + WAL checkpoint）、`ListBackups`、`RestoreFromBackup` | 数据库级一致性快照。恢复前先对备份做只读 `quick_check` 校验、当前库**复制**保留为 `sessions.db.pre-restore-<ms>` 退路副本（审计 A8：先验证、先留退路、再破坏；用 copy 而非 rename——批量改名会触发安全软件的勒索行为启发式）；恢复后 reopen 再跑一次 quick_check |
 | **完整性检查**（ch06 恢复） | `PRAGMA quick_check` 启动校验 | 检测页头/索引损坏 |
 | **测量**（ch10「measure」） | `BenchmarkAppendMessage`/`SearchMessages`/`GetMessages`/`ListSessions` | 各热路径量化（AppendMessage ~0.9ms/op） |

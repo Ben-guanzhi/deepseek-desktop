@@ -414,7 +414,7 @@ func execBashWithProgress(call ToolCall, confirm ConfirmFunc, workDir string, pr
 // （Windows PowerShell 5.1，系统自带）。
 func execPowershellWithProgress(call ToolCall, confirm ConfirmFunc, workDir string, progress func(string), opts ...toolExecOpt) (string, error) {
 	if !isWindows() {
-		return "", fmt.Errorf("powershell 工具仅 Windows 可用")
+		return "", &UnsupportedError{Feature: "powershell", Reason: "powershell 工具仅 Windows 可用"}
 	}
 	return execShellCommon(call, confirm, workDir, progress, "powershell", func(command string) *exec.Cmd {
 		shell := "powershell"

@@ -261,6 +261,8 @@ type toolExecOpts struct {
 	scheduler *Scheduler
 	// subagents：子代理运行时注册表（Phase 6 收编单例：经工具链透传，取代全局旁路）。
 	subagents *subagentRegistryTable
+	// clock 可注入时钟（子工具透传用，默认 nil 走真实时钟）。
+	clock Clock
 }
 
 // toolExecOpt 可选回调的设置项（可变参数，避免改动所有 exec* 的签名）。
@@ -543,6 +545,11 @@ func executeToolCtx(ctx context.Context, call ToolCall, confirm ConfirmFuncCtx, 
 			}
 		}
 	}
+	// 计划模式硬闸门：放在 DSH 插件改写之后、MCP/内置执行之前，
+	// 确保对最终落地的参数生效（内置工具、MCP 工具、Code Mode 内部调用同覆盖）。
+	if err := planModeGate(o, call); err != nil {
+		return "", err
+	}
 	// P5-2：MCP 工具（`<server>_<tool>`）优先路由到 MCP 源；内置工具名不会命中 Resolve。
 	// Phase 6：源经工具链注入（o.mcpSource），不再读 GetMCPSource 全局旁路。
 	if src := o.mcpSource; src != nil {
@@ -592,7 +599,21 @@ func execOptionsFrom(o toolExecOpts) []toolExecOpt {
 	if o.sessionID != "" {
 		out = append(out, withSessionID(o.sessionID))
 	}
+	if o.store != nil {
+		out = append(out, withStore(o.store))
+	}
+	if o.subagents != nil {
+		out = append(out, withSubagents(o.subagents))
+	}
+	if o.clock != nil {
+		out = append(out, withToolClock(o.clock))
+	}
 	return out
+}
+
+// withToolClock 透传时钟给内部工具调用。
+func withToolClock(clk Clock) toolExecOpt {
+	return func(o *toolExecOpts) { o.clock = clk }
 }
 
 // resolveToolPath 将工具参数路径解析为绝对路径，并强制 containment：

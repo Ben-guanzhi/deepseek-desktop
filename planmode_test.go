@@ -36,6 +36,7 @@ func TestSchemaMigrationV11ToV12(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
+	_, _ = db.Exec("DROP TRIGGER IF EXISTS trg_sessions_meta_revision")
 	if _, err := db.Exec("ALTER TABLE sessions DROP COLUMN plan_mode"); err != nil {
 		db.Close()
 		t.Fatalf("DROP COLUMN: %v", err)

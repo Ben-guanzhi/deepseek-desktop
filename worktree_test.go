@@ -554,12 +554,16 @@ func TestWorktreeListSorted(t *testing.T) {
 
 // TestWorktreeGitCommandNoShell 确认 git 调用不经过 shell（无注入面）。
 func TestWorktreeGitCommandNoShell(t *testing.T) {
-	// 传入含 shell 元字符的路径参数，git 只会把它当普通参数。
+	// 传入含 shell 元字符的参数，git 只会把它当普通参数。
+	// 注意：若当前目录恰好在 git 仓库内，rev-parse 会把 `--git-dir;echo pwned`
+	// 原样回显到 stdout（合法行为，不是注入）。真正的 shell 注入会额外执行
+	// `echo pwned`，产生一行独立的 `pwned`。因此检查是否存在独立输出整行 `pwned`。
 	out, err := runGit(context.Background(), "", "rev-parse", "--git-dir;echo pwned")
 	if err == nil {
-		// 在非仓库目录会失败；只要没有执行 shell 就没有注入
-		if strings.Contains(out, "pwned") {
-			t.Fatal("疑似 shell 注入")
+		for _, line := range strings.Split(out, "\n") {
+			if strings.TrimSpace(line) == "pwned" {
+				t.Fatalf("疑似 shell 注入（输出含独立 pwned 行）：%q", out)
+			}
 		}
 	}
 	// 用 --version 验证参数按数组传递

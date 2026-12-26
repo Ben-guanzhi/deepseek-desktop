@@ -73,39 +73,66 @@ type teamState struct {
 	Members []teamMember
 }
 
-// teamRegistry 进程内的团队表。
-var teamRegistry = struct {
+// teamRegistryTable 进程内的团队表（命名类型，可注册进 AppContext 并绑定到子代理表）。
+type teamRegistryTable struct {
 	mu    sync.RWMutex
 	byID  map[string]*teamState
 	order []string
-}{byID: map[string]*teamState{}}
+}
 
-// getTeam 读团队状态（**值副本**，与 getSubagent 同理避免数据竞争）。
-func getTeam(teamID string) (teamState, bool) {
-	teamRegistry.mu.RLock()
-	defer teamRegistry.mu.RUnlock()
-	t, ok := teamRegistry.byID[teamID]
+var defaultTeamRegistry = &teamRegistryTable{byID: map[string]*teamState{}}
+
+// teamRegistry 全局默认团队表（测试直接引用；业务路径用 c.teams()）。
+var teamRegistry = defaultTeamRegistry
+
+func (t *teamRegistryTable) get(teamID string) (teamState, bool) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	v, ok := t.byID[teamID]
 	if !ok {
 		return teamState{}, false
 	}
-	cp := *t
-	cp.Members = append([]teamMember(nil), t.Members...)
+	cp := *v
+	cp.Members = append([]teamMember(nil), v.Members...)
 	return cp, true
 }
 
-// setTeam 原子更新团队状态。
-func setTeam(teamID string, fn func(*teamState)) {
-	teamRegistry.mu.Lock()
-	defer teamRegistry.mu.Unlock()
-	if t, ok := teamRegistry.byID[teamID]; ok {
-		fn(t)
+func (t *teamRegistryTable) set(teamID string, fn func(*teamState)) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if v, ok := t.byID[teamID]; ok {
+		fn(v)
 	}
 }
 
-// teamHost 团队宿主（与 subagentHost 同一个 ChatService，main.go 注册）。
+func (t *teamRegistryTable) put(teamID string, st *teamState) {
+	t.mu.Lock()
+	if t.byID == nil {
+		t.byID = map[string]*teamState{}
+	}
+	t.byID[teamID] = st
+	t.order = append(t.order, teamID)
+	t.mu.Unlock()
+}
+
+func (t *teamRegistryTable) ids() []string {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return append([]string(nil), t.order...)
+}
+
+// c.teams() 解析本实例的团队表（挂在子代理表的配对引用上，保证两者同一实例域）。
+func (c *ChatService) teams() *teamRegistryTable {
+	return c.subagents().teamTable()
+}
+
+func getTeam(teamID string) (teamState, bool)    { return teamRegistry.get(teamID) }
+func setTeam(teamID string, fn func(*teamState)) { teamRegistry.set(teamID, fn) }
+
+// teamHost 包级兼容宿主：仅供直接调用 exec* 且不传 toolExecOpts.subagents 的旧测试使用。
 var teamHost *ChatService
 
-// RegisterTeamHost 注册团队宿主。
+// RegisterTeamHost 注册默认表兼容团队宿主（测试用）。生产路径由表内 host 提供。
 func RegisterTeamHost(c *ChatService) { teamHost = c }
 
 // ─────────────── 会话创建与调度 ───────────────
@@ -142,7 +169,7 @@ func (c *ChatService) CreateTeam(ctx context.Context, parentSessionID, goal stri
 		TeamID:          teamID,
 		ParentSessionID: parentSessionID,
 		Goal:            goal,
-		CreatedAt:       time.Now().UnixMilli(),
+		CreatedAt:       c.clock().Now().UnixMilli(),
 		State:           "running",
 		Members:         make([]teamMember, 0, len(tasks)),
 	}
@@ -150,10 +177,12 @@ func (c *ChatService) CreateTeam(ctx context.Context, parentSessionID, goal stri
 	// 1) 逐个准备成员会话（初态 pending：等调度器放行）。
 	// 若中途失败，把已建的成员置为 failed 并触发它们的终态钩子 ——
 	// 否则它们永远卡在 pending，且 subagentRegistry 会泄漏（B2b 实测审查发现）。
+	subs := c.subagents()
+	teams := c.teams()
 	created := make([]string, 0, len(tasks))
 	failCreated := func(reason string) (string, error) {
 		for _, id := range created {
-			finalizeSubagent(id, "failed", reason, "")
+			subs.settle(id, "failed", reason, "")
 		}
 		return "", fmt.Errorf("%s", reason)
 	}
@@ -175,22 +204,19 @@ func (c *ChatService) CreateTeam(ctx context.Context, parentSessionID, goal stri
 		created = append(created, childID)
 		// 团队成员不逐个发 subagent:settled：由 team:settled 统一通知父会话，
 		// 否则 8 个成员 = 8 条 UI 噪音（bounded output）。
-		setSubagentState(childID, func(s *subagentState) { s.Notify = false })
+		subs.set(childID, func(s *subagentState) { s.Notify = false })
 		t.Members = append(t.Members, teamMember{
 			ChildID: childID, Seq: i, Label: label, Task: taskPrompt, Prompt: memberPrompt,
 		})
 	}
 
 	// 2) 注册团队（在启动任何成员之前，钩子回调能查到它）。
-	teamRegistry.mu.Lock()
-	teamRegistry.byID[teamID] = t
-	teamRegistry.order = append(teamRegistry.order, teamID)
-	teamRegistry.mu.Unlock()
+	teams.put(teamID, t)
 
-	// 3) 注册终态钩子：每个成员结束时唤醒调度器。
+	// 3) 注册终态钩子：每个成员结束时唤醒调度器（登记在所属子代理表，实例隔离）。
 	for _, m := range t.Members {
 		childID := m.ChildID
-		onSubagentSettle(childID, func(st subagentState) {
+		subs.onSettle(childID, func(st subagentState) {
 			c.onTeamMemberSettled(teamID, childID, st)
 		})
 	}
@@ -223,7 +249,8 @@ func buildTeamMemberPrompt(goal, label, task string, total int) string {
 // teamScheduler 有界并发调度：一次最多 maxConcurrentTeamMembers 个成员运行，
 // 成员 settle 后（终态钩子）再放行下一个。全部 settle 后汇总。
 func (c *ChatService) teamScheduler(teamID, workspaceID string) {
-	t, ok := getTeam(teamID)
+	teams := c.teams()
+	t, ok := teams.get(teamID)
 	if !ok {
 		return
 	}
@@ -233,11 +260,11 @@ func (c *ChatService) teamScheduler(teamID, workspaceID string) {
 
 	// 初轮：放行前 N 个
 	launch := func() {
-		for started < len(pending) && countTeamRunning(teamID) < maxConcurrentTeamMembers {
+		for started < len(pending) && c.countTeamRunning(teamID) < maxConcurrentTeamMembers {
 			m := pending[started]
 			started++
 			// 检查团队是否已被取消：取消后不再启动新成员
-			if cur, ok := getTeam(teamID); ok && cur.State == "cancelled" {
+			if cur, ok := teams.get(teamID); ok && cur.State == "cancelled" {
 				return
 			}
 			c.runSubagentSession(m.ChildID, t.ParentSessionID, m.Prompt, workspaceID)
@@ -245,53 +272,62 @@ func (c *ChatService) teamScheduler(teamID, workspaceID string) {
 	}
 	launch()
 
-	// 等待「全部成员 settle」。终态钩子（onTeamMemberSettled）只负责在
-	// 全员结束时尝试汇总；放行下一个等待成员由这个 200ms 轮询驱动 ——
-	// 刻意不把调度逻辑放进钩子里：钩子在 finalizeSubagent 里、锁外调用，
-	// 若与 CreateTeam 的注册顺序交错，容易出现「成员还没注册完就触发调度」。
-	// 轮询让所有路径（正常结束/失败/取消/异常）都能收敛，代价只是 ≤200ms 延迟。
-	ticker := time.NewTicker(200 * time.Millisecond)
-	defer ticker.Stop()
-	for range ticker.C {
-		cur, ok := getTeam(teamID)
-		if !ok {
-			return
-		}
-		if cur.State == "cancelled" {
-			return
-		}
-		// 放行等待中的成员（某个成员刚 settle，槽位空出）
-		launch()
-		if allTeamMembersSettled(teamID) {
-			finishTeam(teamID)
+	// 等待「全部成员 settle」。轮询间隔走注入的时钟（默认真实时钟，测试可虚拟推进）。
+	interval := 200 * time.Millisecond
+	clk := c.clock()
+	timer := clk.Timer(interval)
+	defer timer.Stop()
+	for {
+		select {
+		case <-timer.C():
+			cur, ok := teams.get(teamID)
+			if !ok {
+				return
+			}
+			if cur.State == "cancelled" {
+				return
+			}
+			launch()
+			if c.allTeamMembersSettled(teamID) {
+				c.finishTeam(teamID)
+				return
+			}
+			timer.Reset(interval)
+		case <-c.ctx.Done():
 			return
 		}
 	}
 }
 
-// countTeamRunning 统计团队内仍在运行的成员数。
-func countTeamRunning(teamID string) int {
-	t, ok := getTeam(teamID)
+func (c *ChatService) countTeamRunning(teamID string) int {
+	return countTeamRunningIn(c.teams(), c.subagents(), teamID)
+}
+
+func (c *ChatService) allTeamMembersSettled(teamID string) bool {
+	return allTeamMembersSettledIn(c.teams(), c.subagents(), teamID)
+}
+
+func countTeamRunningIn(teams *teamRegistryTable, subs *subagentRegistryTable, teamID string) int {
+	t, ok := teams.get(teamID)
 	if !ok {
 		return 0
 	}
 	n := 0
 	for _, m := range t.Members {
-		if st, ok := getSubagent(m.ChildID); ok && st.State == "running" {
+		if st, ok := subs.get(m.ChildID); ok && st.State == "running" {
 			n++
 		}
 	}
 	return n
 }
 
-// allTeamMembersSettled 是否所有成员都进入终态。
-func allTeamMembersSettled(teamID string) bool {
-	t, ok := getTeam(teamID)
+func allTeamMembersSettledIn(teams *teamRegistryTable, subs *subagentRegistryTable, teamID string) bool {
+	t, ok := teams.get(teamID)
 	if !ok {
 		return false
 	}
 	for _, m := range t.Members {
-		st, ok := getSubagent(m.ChildID)
+		st, ok := subs.get(m.ChildID)
 		if !ok {
 			return false
 		}
@@ -304,14 +340,21 @@ func allTeamMembersSettled(teamID string) bool {
 	return true
 }
 
+// 兼容旧测试：默认表上的查询辅助。
+func countTeamRunning(teamID string) int {
+	return countTeamRunningIn(teamRegistry, subagentRegistry, teamID)
+}
+func allTeamMembersSettled(teamID string) bool {
+	return allTeamMembersSettledIn(teamRegistry, subagentRegistry, teamID)
+}
+
 // onTeamMemberSettled 终态钩子：一个成员结束 → 可能放行下一个 → 尝试汇总。
 func (c *ChatService) onTeamMemberSettled(teamID, childID string, st subagentState) {
-	// 团队可能已被取消并移除；忽略即可（成员状态已经落定）。
-	if _, ok := getTeam(teamID); !ok {
+	if _, ok := c.teams().get(teamID); !ok {
 		return
 	}
-	if allTeamMembersSettled(teamID) {
-		finishTeam(teamID)
+	if c.allTeamMembersSettled(teamID) {
+		c.finishTeam(teamID)
 	}
 }
 
@@ -319,17 +362,19 @@ func (c *ChatService) onTeamMemberSettled(teamID, childID string, st subagentSta
 //
 // 汇总**只在内存里**做（不写父会话历史，保持 append-only）；
 // 结果按成员 Seq 排序，保证确定性（与完成先后无关）。
-func finishTeam(teamID string) {
-	// 用 setTeam 的锁做「只汇总一次」的原子判定：多个成员的终态钩子
+func (c *ChatService) finishTeam(teamID string) {
+	teams := c.teams()
+	subs := c.subagents()
+	// 用 set 的锁做「只汇总一次」的原子判定：多个成员的终态钩子
 	// 可能几乎同时到达，若把判定放在锁外会重复发 team:settled。
-	setTeam(teamID, func(t *teamState) {
+	teams.set(teamID, func(t *teamState) {
 		if t.State == "done" || t.State == "partial" || t.State == "cancelled" {
 			return // 已汇总，幂等
 		}
 		results := make([]TeamMemberResult, 0, len(t.Members))
 		failed := 0
 		for _, m := range t.Members {
-			st, ok := getSubagent(m.ChildID)
+			st, ok := subs.get(m.ChildID)
 			if !ok {
 				continue
 			}
@@ -349,7 +394,7 @@ func finishTeam(teamID string) {
 			state = "partial"
 		}
 		t.State = state
-		t.SettledAt = time.Now().UnixMilli()
+		t.SettledAt = c.clock().Now().UnixMilli()
 		// 事件与状态同一临界区发出，保证 order；emit 不回调进 registry，无死锁。
 		emitTeamSettled(applicationGet(), TeamSettledEvent{
 			ParentSessionID: t.ParentSessionID,
@@ -376,14 +421,15 @@ type TeamMemberResult struct {
 
 // TeamStatus 查团队进度（绑定给前端/模型）。
 func (c *ChatService) TeamStatus(teamID string) (map[string]any, error) {
-	t, ok := getTeam(teamID)
+	t, ok := c.teams().get(teamID)
 	if !ok {
 		return nil, fmt.Errorf("未知的团队: %s", teamID)
 	}
+	subs := c.subagents()
 	members := make([]map[string]any, 0, len(t.Members))
 	running := 0
 	for _, m := range t.Members {
-		st, _ := getSubagent(m.ChildID)
+		st, _ := subs.get(m.ChildID)
 		members = append(members, map[string]any{
 			"childId": m.ChildID, "seq": m.Seq, "label": m.Label,
 			"task": truncateText(m.Task, 120), "state": st.State,
@@ -405,10 +451,11 @@ func (c *ChatService) TeamStatus(teamID string) (map[string]any, error) {
 //
 // 与 agent_result 同设计：轮询 + 状态可见，不做不可取消的阻塞等待。
 func (c *ChatService) TeamResults(teamID string) (map[string]any, error) {
-	t, ok := getTeam(teamID)
+	t, ok := c.teams().get(teamID)
 	if !ok {
 		return nil, fmt.Errorf("未知的团队: %s", teamID)
 	}
+	subs := c.subagents()
 	m, err := c.TeamStatus(teamID)
 	if err != nil {
 		return nil, err
@@ -416,7 +463,7 @@ func (c *ChatService) TeamResults(teamID string) (map[string]any, error) {
 	results := make([]TeamMemberResult, 0, len(t.Members))
 	failed := 0
 	for _, mem := range t.Members {
-		st, _ := getSubagent(mem.ChildID)
+		st, _ := subs.get(mem.ChildID)
 		r := TeamMemberResult{
 			ChildID: mem.ChildID, Seq: mem.Seq, Label: mem.Label, Task: mem.Task,
 			State: st.State, Result: truncateText(st.Result, 4000), Error: st.Err,
@@ -427,16 +474,13 @@ func (c *ChatService) TeamResults(teamID string) (map[string]any, error) {
 		results = append(results, r)
 	}
 	sort.Slice(results, func(i, j int) bool { return results[i].Seq < results[j].Seq })
-	allSettled := allTeamMembersSettled(teamID)
+	allSettled := c.allTeamMembersSettled(teamID)
 	m["settled"] = allSettled
 	m["results"] = results
 	m["failedCount"] = failed
 	if allSettled {
-		// 汇总可能还没跑完（钩子与调度器都可能调 finishTeam），这里兜底触发一次。
-		// finishTeam 对 cancelled 幂等，取消后查询不会误发事件。
-		finishTeam(teamID)
-		// 刷新 state：TeamStatus 是在 finishTeam 之前取的，此时可能还是 running。
-		if cur, ok := getTeam(teamID); ok {
+		c.finishTeam(teamID)
+		if cur, ok := c.teams().get(teamID); ok {
 			m["state"] = cur.State
 			m["settledAt"] = cur.SettledAt
 		}
@@ -446,16 +490,17 @@ func (c *ChatService) TeamResults(teamID string) (map[string]any, error) {
 
 // CancelTeam 取消团队：把未结束的成员（running + pending）全部置为 cancelled。
 func (c *ChatService) CancelTeam(teamID string) error {
-	t, ok := getTeam(teamID)
+	t, ok := c.teams().get(teamID)
 	if !ok {
 		return fmt.Errorf("未知的团队: %s", teamID)
 	}
-	setTeam(teamID, func(t *teamState) {
+	subs := c.subagents()
+	c.teams().set(teamID, func(t *teamState) {
 		t.State = "cancelled"
-		t.SettledAt = time.Now().UnixMilli()
+		t.SettledAt = c.clock().Now().UnixMilli()
 	})
 	for _, m := range t.Members {
-		st, ok := getSubagent(m.ChildID)
+		st, ok := subs.get(m.ChildID)
 		if !ok {
 			continue
 		}
@@ -465,7 +510,7 @@ func (c *ChatService) CancelTeam(teamID string) error {
 		case "running":
 			c.runs.Cancel(m.ChildID)
 		}
-		finalizeSubagent(m.ChildID, "cancelled", "团队已取消", "")
+		subs.settle(m.ChildID, "cancelled", "团队已取消", "")
 	}
 	emitTeamSettled(applicationGet(), TeamSettledEvent{
 		ParentSessionID: t.ParentSessionID,
@@ -479,12 +524,11 @@ func (c *ChatService) CancelTeam(teamID string) error {
 
 // ListTeams 列出某父会话的团队（绑定给前端 UI）。
 func (c *ChatService) ListTeams(parentSessionID string) ([]map[string]any, error) {
-	teamRegistry.mu.RLock()
-	ids := append([]string(nil), teamRegistry.order...)
-	teamRegistry.mu.RUnlock()
+	teams := c.teams()
+	ids := teams.ids()
 	out := make([]map[string]any, 0)
 	for _, id := range ids {
-		t, ok := getTeam(id)
+		t, ok := teams.get(id)
 		if !ok || t.ParentSessionID != parentSessionID {
 			continue
 		}

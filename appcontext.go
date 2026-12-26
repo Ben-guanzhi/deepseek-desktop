@@ -1,9 +1,11 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"sync"
+	"time"
 )
 
 // component 是一个依赖感知的注册组件（对应论文 §3.2 coeffect specification 的具象化）。
@@ -61,16 +63,24 @@ type AppContext struct {
 	// permanentlyInactive 记录因依赖环被标记为永久失活的组件 key（论文 §6.5）。
 	// 依赖环可仅凭声明预测，运行期据此报告；Close 之后仍可查询，便于调用方显式处理。
 	permanentlyInactive []string
+
+	// ctx / cancel 使 AppContext 本身实现标准库 context.Context：
+	// Close() 时 cancel()，后台协程（如团队调度器）可直接 select c.ctx.Done()。
+	ctx    context.Context
+	cancel context.CancelFunc
 }
 
 // NewAppContext 创建根上下文。
 func NewAppContext() *AppContext {
+	goCtx, cancel := context.WithCancel(context.Background())
 	return &AppContext{
 		store:               make(map[string]any),
 		interceptors:        make(map[string]func(key string, value any) any),
 		disposers:           make([]func(), 0, 8),
 		components:          make([]component, 0, 8),
 		permanentlyInactive: make([]string, 0, 4),
+		ctx:                 goCtx,
+		cancel:              cancel,
 	}
 }
 
@@ -78,6 +88,7 @@ func NewAppContext() *AppContext {
 // 子上下文的写操作只影响自身层；读操作优先查自身层，未命中回退到父层。
 // 父层（ρ）是共享状态，子层（σ）是组件的私有视图——组件的 effect 不会泄漏到共享表。
 func (c *AppContext) Isolate() *AppContext {
+	goCtx, cancel := context.WithCancel(c)
 	return &AppContext{
 		parent:              c,
 		store:               make(map[string]any),
@@ -85,8 +96,17 @@ func (c *AppContext) Isolate() *AppContext {
 		disposers:           make([]func(), 0, 4),
 		components:          make([]component, 0, 4),
 		permanentlyInactive: make([]string, 0, 4),
+		ctx:                 goCtx,
+		cancel:              cancel,
 	}
 }
+
+// ── context.Context 接口（使 AppContext 可作为标准上下文传递/取消）──
+
+func (c *AppContext) Deadline() (time.Time, bool) { return c.ctx.Deadline() }
+func (c *AppContext) Done() <-chan struct{}       { return c.ctx.Done() }
+func (c *AppContext) Err() error                  { return c.ctx.Err() }
+func (c *AppContext) Value(key any) any           { return c.ctx.Value(key) }
 
 // Get 读取 key 的值。优先查自身层，未命中回退父层。不存在的 key 返回 nil。
 // 对应论文 §3.2 coeffect get：读取操作不触发效果，无副作用。
@@ -244,6 +264,9 @@ func (c *AppContext) Close() error {
 		c.permanentlyInactive = append(c.permanentlyInactive, inactiveKeys...)
 	}
 	c.mu.Unlock()
+	if c.cancel != nil {
+		c.cancel()
+	}
 
 	// 依赖感知组件：consumer 先于 provider 卸载（Theorem 70）；环上组件已永久失活，跳过
 	for _, idx := range order {

@@ -76,9 +76,9 @@ func resetTeamRegistries() {
 	subagentRegistry.byID = map[string]*subagentState{}
 	subagentRegistry.order = nil
 	subagentRegistry.mu.Unlock()
-	subagentSettleHooks.mu.Lock()
-	subagentSettleHooks.hooks = map[string][]func(subagentState){}
-	subagentSettleHooks.mu.Unlock()
+	subagentRegistry.mu.Lock()
+	subagentRegistry.hooks = map[string][]func(subagentState){}
+	subagentRegistry.mu.Unlock()
 	teamRegistry.mu.Lock()
 	teamRegistry.byID = map[string]*teamState{}
 	teamRegistry.order = nil

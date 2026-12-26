@@ -31,6 +31,128 @@ import (
 	"github.com/wailsapp/wails/v3/pkg/application"
 )
 
+// ── 计划模式硬闸门（Plan Mode Hard Gate）────────────────────────────────────
+//
+// 借鉴 DSH / Claude Code 的「soft guidance + hard enforcement」双层防护：
+// 仅注入 planGuidance 提示词属于软约束——模型在长上下文或工具返回诱导下可能越权调用
+// write/edit/bash。这里在工具统一分派入口 executeToolCtx 加一道确定性硬闸门：
+// 计划模式开启期间，只有只读调研工具与通过只读白名单校验的 shell 子命令才能执行。
+// Code Mode 内部的 callTool 同样经 executeToolCtx，因此沙箱脚本无法绕过。
+
+// planModeReadOnlyTools 计划模式下明确放行的工具（只读或纯规划/元信息）。
+var planModeReadOnlyTools = map[string]bool{
+	"read": true, "read_file": true, "ls": true, "list_dir": true,
+	"grep": true, "find": true,
+	"question": true, "ask_user": true,
+	"agent_status": true, "agent_result": true,
+	"team_status": true, "team_results": true,
+	"schedule_list": true,
+	"get_goal":      true,
+	"todo":          true, "todo_write": true, // 待办清单属于规划产物
+	"exit_plan_mode": true, // 计划模式唯一合法出口
+	"codemode":       true, // Code Mode 本身只跑沙箱脚本；其内部每次 callTool 都会再过本闸门
+}
+
+// planModeReadOnlyShells 允许在计划模式下运行的只读 shell 可执行词（小写，不含扩展名）。
+var planModeReadOnlyShells = map[string]bool{
+	"ls": true, "dir": true, "pwd": true, "cat": true, "type": true,
+	"echo": true, "write-output": true, "printf": true,
+	"head": true, "tail": true, "wc": true, "more": true, "findstr": true,
+	"rg": true, "grep": true, "which": true, "where": true, "where.exe": true,
+	"get-content": true, "get-childitem": true, "get-item": true, "get-location": true,
+	"get-process": true, "select-string": true, "test-path": true, "resolve-path": true,
+	"out-string": true, "select-object": true, "format-table": true, "format-list": true,
+	"git": true, // 进一步校验 git 子命令
+}
+
+// planModeReadOnlyGitSubcmds git 的只读子命令白名单。
+var planModeReadOnlyGitSubcmds = map[string]bool{
+	"status": true, "diff": true, "log": true, "show": true,
+	"branch": true, "rev-parse": true, "ls-files": true, "ls-tree": true,
+	"blame": true, "describe": true, "rev-list": true, "cat-file": true,
+}
+
+// isPlanModeShellReadOnly 判定一条 shell 命令在计划模式下是否只读。
+// 规则：必须先经 scanShellCommand 安全扫描；每个子命令不含输出重定向/写文件重定向符 `>`；
+// 首词在只读白名单中；git 仅允许只读子命令，且禁止 `git branch -D/-m` 等带分支参数的分支修改形式。
+func isPlanModeShellReadOnly(command string) (bool, string) {
+	subs, err := scanShellCommand(command)
+	if err != nil {
+		return false, err.Error()
+	}
+	for _, sub := range subs {
+		if strings.Contains(sub, ">") || strings.Contains(sub, ">>") {
+			return false, "命令含重定向写入（>）：" + sub
+		}
+		fields := strings.Fields(sub)
+		if len(fields) == 0 {
+			return false, "空子命令"
+		}
+		exe := strings.ToLower(strings.Trim(fields[0], "\"'"))
+		// 去掉可能的扩展名（如 powershell 脚本名）
+		base := strings.TrimSuffix(exe, ".exe")
+		base = strings.TrimSuffix(base, ".cmd")
+		base = strings.TrimSuffix(base, ".bat")
+		if !planModeReadOnlyShells[base] {
+			return false, fmt.Sprintf("子命令 %q 不在只读命令白名单", fields[0])
+		}
+		if base == "git" {
+			if len(fields) < 2 {
+				return false, "git 缺少只读子命令"
+			}
+			subcmd := strings.ToLower(fields[1])
+			if !planModeReadOnlyGitSubcmds[subcmd] {
+				return false, fmt.Sprintf("git 子命令 %q 非只读", fields[1])
+			}
+			if subcmd == "branch" {
+				// git branch 无参数或 -a/-r/-v/--list 为只读；带非 '-' 参数（分支名）或 -d/-D/-m/-M 即拒绝
+				for _, arg := range fields[2:] {
+					if !strings.HasPrefix(arg, "-") {
+						return false, "git branch 带分支名参数可能创建分支"
+					}
+					la := strings.ToLower(arg)
+					if strings.Contains(la, "d") || strings.Contains(la, "m") || strings.Contains(la, "c") {
+						return false, "git branch 含修改标志 " + arg
+					}
+				}
+			}
+		}
+	}
+	return true, ""
+}
+
+// planModeGate 计划模式硬闸门：返回非 nil 错误表示本次工具调用被拦截。
+// o.store / o.sessionID 由执行链注入；未注入会话存储（纯函数单测）时不拦截。
+func planModeGate(o toolExecOpts, call ToolCall) error {
+	if o.store == nil || o.sessionID == "" {
+		return nil
+	}
+	on, err := planModeOf(o.store.db, o.sessionID)
+	if err != nil {
+		// 读计划模式状态失败时：只读工具放行，其余保守拦截（fail-closed）。
+		if planModeReadOnlyTools[call.Name] {
+			return nil
+		}
+		return fmt.Errorf("计划模式闸门读取状态失败，已保守阻止工具 %s: %w", call.Name, err)
+	}
+	if !on {
+		return nil
+	}
+	if planModeReadOnlyTools[call.Name] {
+		return nil
+	}
+	switch call.Name {
+	case "bash", "run_command", "powershell", "pwsh":
+		cmd := strings.TrimSpace(argString(call.Arguments, "command"))
+		ok, why := isPlanModeShellReadOnly(cmd)
+		if !ok {
+			return fmt.Errorf("计划模式（硬闸门）阻止执行非只读命令：%s。请先调研并用 exit_plan_mode 提交计划，或执行 /plan off 退出计划模式。", why)
+		}
+		return nil
+	}
+	return fmt.Errorf("计划模式（硬闸门）已阻止工具 %s：当前只允许只读调研（read/grep/find/ls 与只读 shell）及 exit_plan_mode。请先完成规划并提交 exit_plan_mode 获批后再执行改动。", call.Name)
+}
+
 // 计划正文的形态校验：必须以 `# 标题` 开头（与 DSH 的 exit_plan_mode 一致）。
 var (
 	regexpPlanHeading  = regexp.MustCompile(`^#\s+\S`)
@@ -51,8 +173,8 @@ const planGuidance = `## 计划模式（当前处于计划模式）
 
 用户要求先规划、后执行。**本轮及后续轮次只允许调研与规划，不得改动任何文件或系统状态。**
 
-允许：读文件、搜索、运行只读命令来核实现状、向用户提问。
-禁止：写入/编辑/删除文件、安装依赖、执行有副作用的命令（除非用户在本轮明确解除计划模式）。
+允许：读文件、搜索、运行只读命令（白名单内只读子命令，禁重定向写入）来核实现状、向用户提问。
+禁止：写入/编辑/删除文件、安装依赖、执行有副作用的命令（工具层已启用硬闸门，非只读调用会被直接拦截；除非用户批准计划或执行 /plan off 退出计划模式）。
 
 完成调研后，用 ` + "`exit_plan_mode`" + ` 工具提交**完整计划**（markdown，以 ` + "`# 标题`" + ` 开头）。
 用户会审阅：批准则退出计划模式并开始执行；需要修改则带着反馈继续规划。

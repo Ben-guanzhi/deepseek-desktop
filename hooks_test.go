@@ -307,7 +307,7 @@ func TestToolLoopHookBlocksCall(t *testing.T) {
 	}
 	var mu sync.Mutex
 	evs, obs := collectObs(&mu)
-	_, err := runToolLoopObserved(context.Background(), "", nil, nil, nil, nil, nil, nil, nil, nil, nil, streamer,
+	_, err := runToolLoopObserved(context.Background(), "", nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, streamer,
 		func(_ context.Context, _, _ string) bool { return true }, dir, obs, hooks)
 	if err != nil {
 		t.Fatalf("runToolLoopObserved: %v", err)
@@ -361,7 +361,7 @@ func TestToolLoopHookRewritesArgs(t *testing.T) {
 	}
 	var mu sync.Mutex
 	_, obs := collectObs(&mu)
-	_, err := runToolLoopObserved(context.Background(), "", nil, nil, nil, nil, nil, nil, nil, nil, nil, streamer,
+	_, err := runToolLoopObserved(context.Background(), "", nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, streamer,
 		func(_ context.Context, _, _ string) bool { return true }, dir, obs, hooks)
 	if err != nil {
 		t.Fatalf("runToolLoopObserved: %v", err)
@@ -401,7 +401,7 @@ func TestToolLoopHookRewritesToolResult(t *testing.T) {
 	}
 	var mu sync.Mutex
 	_, obs := collectObs(&mu)
-	conv, err := runToolLoopObserved(context.Background(), "", nil, nil, nil, nil, nil, nil, nil, nil, nil, streamer,
+	conv, err := runToolLoopObserved(context.Background(), "", nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, streamer,
 		func(_ context.Context, _, _ string) bool { return true }, dir, obs, hooks)
 	if err != nil {
 		t.Fatalf("runToolLoopObserved: %v", err)
@@ -438,7 +438,7 @@ func TestToolLoopHookNoHooksUnchanged(t *testing.T) {
 	}
 	var mu sync.Mutex
 	_, obs := collectObs(&mu)
-	_, err := runToolLoopObserved(context.Background(), "", nil, nil, nil, nil, nil, nil, nil, nil, nil, streamer,
+	_, err := runToolLoopObserved(context.Background(), "", nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, streamer,
 		func(_ context.Context, _, _ string) bool { return true }, dir, obs, nil)
 	if err != nil {
 		t.Fatalf("runToolLoopObserved: %v", err)

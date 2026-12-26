@@ -30,7 +30,7 @@ func execCreateWorktree(ctx context.Context, call ToolCall, o toolExecOpts, work
 	// 本项目 CreateWorktree 以「当前分支为基线」创建（P5-4 语义）。
 	// base 非默认时如实告知（不静默忽略）。
 	if base != "" && base != "HEAD" {
-		return "说明：本实现从会话工作区的当前分支创建 worktree（不支持指定 base）。" +
+		return "说明：本实现从会话工作区的当前分支创建 worktree（不支持指定 base，code=unsupported_base）。" +
 			"如需从特定提交开始，请先用 bash 执行 git checkout/switch 到目标基线再重试。", nil
 	}
 	// 回调经 goalLifecycleRegistry 注入（与 goal lifecycle 同一模式）。
@@ -46,10 +46,14 @@ func execCreateWorktree(ctx context.Context, call ToolCall, o toolExecOpts, work
 		// 如实区分两种形态。
 		if res.Info.Path != "" {
 			return fmt.Sprintf(
-				"worktree 已存在，直接复用。\n路径：%s\n分支：%s（基线 %s）\n\n本会话后续的文件工具都将以该目录为工作根。",
+				"worktree 已存在，直接复用（code=already_exists）。\n路径：%s\n分支：%s（基线 %s）\n\n本会话后续的文件工具都将以该目录为工作根。",
 				res.Info.Path, res.Info.Branch, res.Info.BaseBranch), nil
 		}
-		return fmt.Sprintf("未创建 worktree：%s。已继续使用工作区原路径。", res.Reason), nil
+		code := res.Code
+		if code == "" {
+			code = "unsupported_environment"
+		}
+		return fmt.Sprintf("未创建 worktree（code=%s）：%s。已继续使用工作区原路径。", code, res.Reason), nil
 	}
 	info := res.Info
 	return fmt.Sprintf(

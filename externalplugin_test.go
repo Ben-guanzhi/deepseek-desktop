@@ -24,14 +24,49 @@ import (
 	"unicode/utf8"
 )
 
+var (
+	mockPluginBuildMu  sync.Mutex
+	mockPluginBinaries = map[string]string{}
+)
+
 // writeMockPlugin 编译一个 mock 插件可执行文件（策略由脚本参数决定）。
 //   - "pass"（放行）/ "block"（阻止）/ "rewrite"（改写）/ "hang"（挂住）/ "badjson"（坏 JSON）
-//   - tag 用于区分同名多次编译（如两个 pass 插件）
+//   - tag 用于区分同名多次复制（如两个 pass 插件需要不同 Command 路径）
+//
+// 性能：同一 behavior 的源码在整个测试进程内只 `go build` 一次（首次约 2~3s），
+// 后续调用直接从缓存复制二进制到目标目录（毫秒级），避免每个测试用例重复冷编译
+// 导致单测耗时 40s+ 或在整包测试中超时。
 func writeMockPlugin(t *testing.T, dir, behavior string, tag ...string) string {
 	t.Helper()
 	suffix := ""
 	if len(tag) > 0 {
 		suffix = "_" + tag[0]
+	}
+	exe := filepath.Join(dir, "mockplugin_"+behavior+suffix+".exe")
+
+	mockPluginBuildMu.Lock()
+	cachedExe, ok := mockPluginBinaries[behavior]
+	if !ok {
+		built, err := buildMockPluginBinary(behavior)
+		if err != nil {
+			mockPluginBuildMu.Unlock()
+			t.Fatalf("编译 mock 插件失败: %v", err)
+		}
+		cachedExe = built
+		mockPluginBinaries[behavior] = built
+	}
+	mockPluginBuildMu.Unlock()
+
+	if err := copyFile(cachedExe, exe); err != nil {
+		t.Fatalf("复制 mock 插件二进制失败: %v", err)
+	}
+	return exe
+}
+
+func buildMockPluginBinary(behavior string) (string, error) {
+	tmpDir, err := os.MkdirTemp("", "dsd-mockplugin-bin-*")
+	if err != nil {
+		return "", err
 	}
 	src := fmt.Sprintf(`package main
 
@@ -75,18 +110,18 @@ func main() {
 	}
 }
 `, behavior)
-	srcPath := filepath.Join(dir, "mockplugin_"+behavior+suffix+".go")
+	srcPath := filepath.Join(tmpDir, "mockplugin_"+behavior+".go")
 	if err := os.WriteFile(srcPath, []byte(src), 0o644); err != nil {
-		t.Fatalf("write src: %v", err)
+		return "", err
 	}
-	exe := filepath.Join(dir, "mockplugin_"+behavior+suffix+".exe")
+	exe := filepath.Join(tmpDir, "mockplugin_"+behavior+".exe")
 	cmd := exec.Command("go", "build", "-o", exe, srcPath)
 	cmd.Env = append(os.Environ(), "GOFLAGS=-mod=mod")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		t.Fatalf("编译 mock 插件失败: %v\n%s", err, out)
+		return "", fmt.Errorf("%v\n%s", err, out)
 	}
-	return exe
+	return exe, nil
 }
 
 // ─────────────── 1. 单行协议 ───────────────
@@ -195,8 +230,16 @@ func TestExternalPluginTimeout(t *testing.T) {
 	reg.SetConfigs([]ExternalPluginConfig{{Name: "slow", Command: hangExe, Enabled: true}})
 	t.Cleanup(func() { reg.Shutdown() })
 
+	p := reg.enabledFor(HookToolCall)[0]
+	// 先预热启动进程再计时：dispatch 内部的 5s 超时计时从写帧开始（p.start() 在其之前），
+	// 若把 cmd.Start() 算进 elapsed，Windows 杀软对新落地 exe 的 CreateProcess 扫描
+	// 可阻塞 8~12s，叠加 5s 超时后造成 14~17s 的假性超时失败。预热后 p.start() 为幂等
+	// 直接返回，测得的即为纯「插件不响应时的 5s 超时」。
+	if err := p.start(); err != nil {
+		t.Fatalf("预热启动插件失败: %v", err)
+	}
 	start := time.Now()
-	out, err := reg.enabledFor(HookToolCall)[0].dispatch(context.Background(), hookEventWire{Name: "tool_call"})
+	out, err := p.dispatch(context.Background(), hookEventWire{Name: "tool_call"})
 	elapsed := time.Since(start)
 	if err == nil {
 		t.Fatal("挂住的插件应超时报错")
@@ -207,9 +250,8 @@ func TestExternalPluginTimeout(t *testing.T) {
 	if elapsed < pluginCallTimeout {
 		t.Fatalf("应等满超时时间，实际 %v", elapsed)
 	}
-	// 上界 +3s（2026-11-19）：A5 修复后超时路径含 mock 进程启动与首次 dispatch 的
-	// 固定开销，Windows 高负载下 +2s 余量会被击穿（偶发 7.15s/7.78s，其中
-	// pluginCallTimeout 本身占 5s）。下界断言已保证等满超时，上界只防「显著超出」。
+	// 上界 +3s：预热后不含进程冷启动，5s 超时 + 异步 resetProcess 正常应在毫秒级返回；
+	// +3s 余量用于覆盖高负载下调度抖动，同时仍能捕获「超时未生效/死等」回归。
 	if elapsed > pluginCallTimeout+3*time.Second {
 		t.Fatalf("超时不应显著超出: %v", elapsed)
 	}

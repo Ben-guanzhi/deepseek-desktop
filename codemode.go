@@ -64,6 +64,8 @@ type codeModeEnv struct {
 	onDiff     func(ToolDiff)
 	sandbox    bool
 	persistent bool
+	subagents  *subagentRegistryTable
+	clock      Clock
 	// calls 计数（防失控脚本）
 	callsMu sync.Mutex
 	calls   int
@@ -259,6 +261,9 @@ func (e *codeModeEnv) callTool(name string, args map[string]any) (string, error)
 		withAclSandbox(e.sandbox),
 		withPersistentShell(e.persistent),
 	}
+	if e.subagents != nil {
+		opts = append(opts, withSubagents(e.subagents))
+	}
 	if e.snapshot != nil {
 		opts = append(opts, withSnapshotSink(e.snapshot))
 	}
@@ -294,6 +299,8 @@ func execCodemode(ctx context.Context, call ToolCall, o toolExecOpts, workDir st
 		onDiff:     o.onDiff,
 		sandbox:    o.useAclSandbox,
 		persistent: o.usePersistentShell,
+		subagents:  o.subagents,
+		clock:      o.clock,
 	}
 	return execCodeMode(env, script)
 }

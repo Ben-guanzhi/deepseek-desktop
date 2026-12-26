@@ -377,11 +377,17 @@ func (s *AgentSession) Prompt(ctx *AppContext, sessionID string, messages []Chat
 	// P5-1：session_start 钩子。
 	c.dispatchHook(runCtx, HookSessionStart, &HookEvent{SessionID: sessionID})
 
+	// 重试退避走本服务的 Clock（SimulatedClock 注入时可确定性推进）与关联随机源。
+	retryOpts := []retryOpt{withRetryClock(c.clock())}
+	if sc, ok := c.clock().(*SimulatedClock); ok {
+		retryOpts = append(retryOpts, withRetryRand(sc.RandFloat64))
+	}
+
 	// 首轮：对可安全重试的 provider 错误做指数退避重试；工具一旦执行过就绝不重跑。
 	loopErr := runTurnWithRetry(runCtx, func() error {
 		_, err := runToolLoopObserved(runCtx, sessionID, c.mustSessionStore(), c.mcpSource(), c.mutationQueues(), c.goalLifecycles(), c.repeatTracker(), c.planReviews(), c.questions(), c.scheduler(), c.subagents(), conversation, streamer, c.confirmFuncCtx(), workRoot, observer, c.hookDispatcher(), snapSinks...)
 		return err
-	}, retrySt, settings, s.core.Bus, sessionID)
+	}, retrySt, settings, s.core.Bus, sessionID, retryOpts...)
 
 	// 溢出恢复：provider 报「超上下文」时压缩一次并重试（Pi 的 compact-and-retry 一次）。
 	if loopErr != nil && sessionID != "" && settings.CompactionEnabled && isContextOverflow(loopErr.Error()) {
@@ -396,7 +402,7 @@ func (s *AgentSession) Prompt(ctx *AppContext, sessionID string, messages []Chat
 						loopErr = runTurnWithRetry(runCtx, func() error {
 							_, err := runToolLoopObserved(runCtx, sessionID, c.mustSessionStore(), c.mcpSource(), c.mutationQueues(), c.goalLifecycles(), c.repeatTracker(), c.planReviews(), c.questions(), c.scheduler(), c.subagents(), conv2, streamer, c.confirmFuncCtx(), workRoot, observer, c.hookDispatcher(), snapSinks...)
 							return err
-						}, retrySt, settings, s.core.Bus, sessionID)
+						}, retrySt, settings, s.core.Bus, sessionID, retryOpts...)
 					}
 				}
 			}
