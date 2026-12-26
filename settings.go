@@ -328,6 +328,23 @@ func (s *SettingsService) SaveSettings(settings Settings) error {
 	settings.ExternalPlugins = sanitizeExternalPlugins(settings.ExternalPlugins)
 	// 项目指引 glob（A3）：规范化（trim/去空/去重/限长）。
 	settings.InstructionGlobs = sanitizeInstructionGlobs(settings.InstructionGlobs)
+	// Envoy NACK 原则（architecture-studies §6.4）：配置更新被拒时沿用最后有效配置。
+	// 先完成序列化与原子落盘，全部成功后才替换内存并应用进程级副作用；
+	// 否则磁盘是旧配置、内存与全局开关已切新值的「半接受」状态会撕裂配置。
+	path, err := s.configPath()
+	if err != nil {
+		return fmt.Errorf("获取配置目录失败: %w", err)
+	}
+	data, err := json.MarshalIndent(settings, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := atomicWriteFile(path, data, 0o600); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.settings = settings
+	s.mu.Unlock()
 	// 立即生效（无需重启）：更新工具层上限。
 	SetToolOutputLimits(settings.ToolOutputMaxLines, settings.ToolOutputMaxBytes)
 	// A4：ACL 沙箱开关立即生效（进程级配置，与输出上限同构）。
@@ -340,20 +357,6 @@ func (s *SettingsService) SaveSettings(settings Settings) error {
 	}
 	// P1：DSH 插件宿主开关立即生效（关闭时终止长驻进程；开启按需启动）。
 	SetDshPluginHostEnabled(settings.DshPluginHostEnabled, settings.DshPluginHostDir, settings.DshPluginHostNode)
-	s.mu.Lock()
-	s.settings = settings
-	path, err := s.configPath()
-	s.mu.Unlock()
-	if err != nil {
-		return fmt.Errorf("获取配置目录失败: %w", err)
-	}
-	data, err := json.MarshalIndent(settings, "", "  ")
-	if err != nil {
-		return err
-	}
-	if err := atomicWriteFile(path, data, 0o600); err != nil {
-		return err
-	}
 	// 落盘后再回调（锁外），使 MCP 注册表即时生效（P5-2）。
 	if s.OnSave != nil {
 		s.OnSave(settings)

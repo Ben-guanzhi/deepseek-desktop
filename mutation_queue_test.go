@@ -331,11 +331,20 @@ func TestToolBatchParallel(t *testing.T) {
 			t.Fatalf("结果顺序错乱: idx=%d callID=%s", i, r.callID)
 		}
 	}
-	// 并行保证：总耗时应明显小于串行（3 次单命令）。用基准自校准：
-	// 串行 ≈ 3×single，断言总耗时 < 2×single（并行下应接近 1×single）。
-	single := timeSingleCommand(slow, t)
-	if single > 0 && elapsed > 2*single {
-		t.Fatalf("同轮工具应并行执行：耗时 %v（单命令基准 %v，串行约 %v）", elapsed, single, 3*single)
+	// 并行保证：紧邻并行批次各测一次「串行执行 3 个相同命令」作为基准，取较小值。
+	// 旧实现用**事后**单命令基准对比**事前**并行耗时，两次测量之间若机器负载突增
+	//（其他编译任务、Windows 杀软扫描 cmd.exe）会让基准偏小而并行耗时被放大，产生
+	// 10s+ 的假阳性失败（全量测试曾实测 11.07s vs 基准 1.07s，而单跑仅 2.16s）。
+	// 成对测量把两者的时间窗口拉到相邻，取最小值进一步容忍单次调度抖动；
+	// 真串行退化（3 个命令排队执行）时并行耗时 ≈ 串行基准，仍会被可靠捕获。
+	serialBefore := timeSerialBatch(slow, 3, t)
+	serialAfter := timeSerialBatch(slow, 3, t)
+	serial := serialBefore
+	if serialAfter > 0 && (serial == 0 || serialAfter < serial) {
+		serial = serialAfter
+	}
+	if serial > 0 && elapsed*5 > serial*4 {
+		t.Fatalf("同轮工具应并行执行：耗时 %v（串行 3 命令基准 %v）", elapsed, serial)
 	}
 
 	// 事件：3 个 start 先发（顺序稳定），3 个 end（乱序但齐全）
@@ -366,18 +375,20 @@ func TestToolBatchParallel(t *testing.T) {
 	}
 }
 
-// timeSingleCommand 测量单次 shell 命令的耗时基准（自校准时序断言用）。
-// 失败或超慢时返回 0（调用方据此跳过时序断言，只保序性断言）。
-func timeSingleCommand(command string, t *testing.T) time.Duration {
+// timeSerialBatch 串行执行 n 次相同命令，测量真实串行基线（自校准时序断言用）。
+// 失败或基线过慢（>15s，说明环境异常）时返回 0，调用方据此跳过时序断言、只保序性断言。
+func timeSerialBatch(command string, n int, t *testing.T) time.Duration {
 	t.Helper()
-	call := ToolCall{ID: "bench", Name: "bash", Arguments: map[string]any{"command": command}}
 	start := time.Now()
-	if _, err := execBash(call, alwaysConfirm, ""); err != nil {
-		t.Logf("基准命令失败，跳过时序断言: %v", err)
-		return 0
+	for i := 0; i < n; i++ {
+		call := ToolCall{ID: fmt.Sprintf("bench%d", i), Name: "bash", Arguments: map[string]any{"command": command}}
+		if _, err := execBash(call, alwaysConfirm, ""); err != nil {
+			t.Logf("串行基准命令失败，跳过时序断言: %v", err)
+			return 0
+		}
 	}
 	d := time.Since(start)
-	if d > 5*time.Second {
+	if d > 15*time.Second {
 		return 0 // 环境过慢：时序断言不可靠
 	}
 	return d

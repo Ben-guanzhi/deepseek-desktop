@@ -1,6 +1,10 @@
 package main
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
 
 // TestSaveSettingsRequiresKeyDirect 直连模式（UseGateway=false）必须提供 API Key。
 func TestSaveSettingsRequiresKeyDirect(t *testing.T) {
@@ -51,5 +55,51 @@ func TestSaveSettingsPiDefaults(t *testing.T) {
 	}
 	if got.PiBinary != defaultPiBinary {
 		t.Fatalf("空 PiBinary 应回填默认值，实际 %q", got.PiBinary)
+	}
+}
+
+// TestSaveSettingsNACKKeepsLastValidConfig 验证 Envoy NACK 原则：
+// 配置落盘失败时，内存设置、进程级全局开关与 OnSave 回调必须全部保持旧有效值，
+// 不允许出现「磁盘旧配置 + 内存新配置」的半接受撕裂状态。
+func TestSaveSettingsNACKKeepsLastValidConfig(t *testing.T) {
+	isolatedHome(t)
+	svc := NewSettingsService()
+	good := Settings{
+		UseGateway:         true,
+		ToolOutputMaxLines: 123,
+		ToolOutputMaxBytes: 8192,
+	}
+	if err := svc.SaveSettings(good); err != nil {
+		t.Fatalf("保存有效配置: %v", err)
+	}
+	callbacks := 0
+	svc.OnSave = func(Settings) { callbacks++ }
+
+	// 用目录占位 config.json，使 os.Rename 原子替换稳定失败（跨平台，无需依赖 ACL 权限）。
+	cfgPath := filepath.Join(appDirOrFatal(t), "config.json")
+	if err := os.Remove(cfgPath); err != nil {
+		t.Fatalf("移除配置文件: %v", err)
+	}
+	if err := os.Mkdir(cfgPath, 0o700); err != nil {
+		t.Fatalf("创建占位目录: %v", err)
+	}
+
+	bad := good
+	bad.ToolOutputMaxLines = 999
+	bad.ToolOutputMaxBytes = 4 << 20
+	bad.PersistentShellEnabled = true
+	if err := svc.SaveSettings(bad); err == nil {
+		t.Fatal("目标为目录时 SaveSettings 应返回错误")
+	}
+	got := svc.GetSettings()
+	if got.ToolOutputMaxLines != good.ToolOutputMaxLines || got.ToolOutputMaxBytes != good.ToolOutputMaxBytes || got.PersistentShellEnabled {
+		t.Fatalf("落盘失败后内存设置被改写: %+v", got)
+	}
+	lines, _ := currentToolOutputLimits()
+	if lines != good.ToolOutputMaxLines {
+		t.Fatalf("落盘失败后进程级输出上限被改写: got %d, want %d", lines, good.ToolOutputMaxLines)
+	}
+	if callbacks != 0 {
+		t.Fatalf("落盘失败不应触发 OnSave，实际 %d 次", callbacks)
 	}
 }
