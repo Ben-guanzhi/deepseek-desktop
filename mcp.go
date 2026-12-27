@@ -35,6 +35,7 @@ import (
 const (
 	// mcpProtocolVersion 客户端声明的协议版本。服务端可回更低版本，以响应为准。
 	mcpProtocolVersion = "2024-11-05"
+
 	// mcpInitializeTimeout 单服务器 initialize 超时。无响应的子进程不能让启动卡死，
 	// 故此处给一个硬上限（工具调用本身的超时另计）。
 	mcpInitializeTimeout = 15 * time.Second
@@ -46,6 +47,14 @@ const (
 
 // errMCPClosed 连接已关闭（进程退出或主动 shutdown）。
 var errMCPClosed = errors.New("mcp: 连接已关闭")
+
+// mcpSupportedProtocolVersions MCP 已发布且本客户端兼容的协议版本集合。
+// 服务端返回集合外版本（含空串）时拒绝握手，不进入就绪态。
+var mcpSupportedProtocolVersions = map[string]bool{
+	"2024-11-05": true,
+	"2025-03-26": true,
+	"2025-06-18": true,
+}
 
 // mcpSource 是当前进程的 MCP 工具源（P5-2）。
 // 采用进程级单例（与 SetToolOutputLimits 的「进程级配置快照」一致）：ChatService
@@ -472,8 +481,10 @@ type mcpServer struct {
 	pending   map[int64]chan mcpResponse
 	tools     []MCPToolDef
 	readyFlag bool
-	closed    bool
-	done      chan struct{}
+	// negotiatedVersion 服务端在 initialize 响应中确认的协议版本（遵循服务端回退值）。
+	negotiatedVersion string
+	closed            bool
+	done              chan struct{}
 
 	closeOnce sync.Once
 
@@ -561,8 +572,20 @@ func (s *mcpServer) initialize(ctx context.Context) error {
 	if err := s.call(ctx, "initialize", params, &result); err != nil {
 		return err
 	}
-	// 通知无 id，服务端不应回复；写失败不致命（后续调用会暴露真实错误）。
-	_ = s.notify("notifications/initialized", map[string]any{})
+	// 按 MCP 规范校验服务端确认的版本：允许服务端回退到受支持的旧版本，
+	// 但空串/未知版本属于协议不兼容（Envoy NACK：拒绝时不进入就绪态）。
+	if !mcpSupportedProtocolVersions[result.ProtocolVersion] {
+		return fmt.Errorf("mcp: 服务器 %q 返回不支持的协议版本 %q（客户端请求 %q）",
+			s.cfg.Name, result.ProtocolVersion, mcpProtocolVersion)
+	}
+	// notifications/initialized 是规范握手第二步；写失败说明管道已断，
+	// 不能继续当作就绪（否则后续 tools/list/call 会挂到超时）。
+	if err := s.notify("notifications/initialized", map[string]any{}); err != nil {
+		return fmt.Errorf("mcp: 发送 initialized 通知失败: %w", err)
+	}
+	s.mu.Lock()
+	s.negotiatedVersion = result.ProtocolVersion
+	s.mu.Unlock()
 	return nil
 }
 

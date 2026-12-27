@@ -21,6 +21,7 @@ import (
 )
 
 const fakeMCPHelperEnv = "FAKE_MCP_HELPER"
+const fakeMCPVersionEnv = "FAKE_MCP_PROTOCOL_VERSION"
 
 // ── ───────── 最小 stdio MCP 服务器（helper process） ── ─────────
 
@@ -66,8 +67,15 @@ func fakeMCPServerLoop(in io.Reader, out io.Writer) {
 func fakeMCPHandle(method string, params json.RawMessage) (any, *fakeRPCError) {
 	switch method {
 	case "initialize":
+		version := "2024-11-05"
+		if v, ok := os.LookupEnv(fakeMCPVersionEnv); ok {
+			version = v // 允许测试显式返回空串（"blank" 哨兵 → ""）
+			if version == "blank" {
+				version = ""
+			}
+		}
 		return map[string]any{
-			"protocolVersion": "2024-11-05",
+			"protocolVersion": version,
 			"capabilities":    map[string]any{},
 			"serverInfo":      map[string]any{"name": "fake", "version": "1.0"},
 		}, nil
@@ -426,6 +434,46 @@ func TestSettingsMCPServersSanitizedInSave(t *testing.T) {
 	})
 	if len(got) != 1 || got[0].Name != "local" {
 		t.Fatalf("MCP 配置未规范化: %+v", got)
+	}
+}
+
+// TestMCPNegotiatedProtocolVersion 验证 MCP initialize 握手：
+// 服务端返回受支持的版本（含回退版本）时协商成功并记录；返回未知/空版本时
+// 明确拒绝、不进入就绪态（NACK，不让后续 tools/list/call 挂住）。
+func TestMCPNegotiatedProtocolVersion(t *testing.T) {
+	run := func(version string) (*mcpServer, error) {
+		exe, args, env := fakeMCPBinary(t)
+		env = append(env, fakeMCPVersionEnv+"="+version)
+		s := newMCPServer(MCPServerConfig{Name: "fake", Command: exe, Args: args, Env: env, Enabled: true})
+		err := s.start(withTimeout(t, 20*time.Second))
+		return s, err
+	}
+
+	// 受支持版本（含服务端回退到旧版本）
+	for _, version := range []string{"2024-11-05", "2025-06-18"} {
+		s, err := run(version)
+		if err != nil {
+			t.Fatalf("版本 %q 应协商成功: %v", version, err)
+		}
+		s.mu.Lock()
+		got := s.negotiatedVersion
+		s.mu.Unlock()
+		if got != version {
+			t.Fatalf("协商版本 = %q, want %q", got, version)
+		}
+		s.shutdown()
+	}
+
+	// 不支持的空串/未知版本：NACK
+	for _, version := range []string{"blank", "1999-01-01"} {
+		s, err := run(version)
+		if err == nil {
+			s.shutdown()
+			t.Fatalf("版本 %q 应被拒绝", version)
+		}
+		if s.ready() {
+			t.Fatalf("版本 %q 被拒后不应进入就绪态", version)
+		}
 	}
 }
 
