@@ -480,10 +480,15 @@ func asSessionConflict(err error, target **SessionConflictError) bool {
 	return errors.As(err, target)
 }
 
+// rpcProtocolVersion 当前 App Server 协议版本（initialize 握手协商）。
+// 老客户端省略 protocol_version 时按 1 处理，保持向后兼容；
+// 显式请求不支持的版本时回 unsupported_protocol_version 而非假装成功（Envoy §6.4）。
+const rpcProtocolVersion = 1
+
 // handleInitialize 处理 initialize 握手：协商版本、能力清单与反向审批支持。
 func (s *rpcServer) handleInitialize(id int64, params json.RawMessage, isNotification bool) {
 	var p struct {
-		ProtocolVersion int `json:"protocol_version"`
+		ProtocolVersion *int `json:"protocol_version"`
 		ClientInfo      struct {
 			Name string `json:"name"`
 		} `json:"client_info"`
@@ -493,6 +498,20 @@ func (s *rpcServer) handleInitialize(id int64, params json.RawMessage, isNotific
 		} `json:"capabilities"`
 	}
 	_ = json.Unmarshal(params, &p)
+	version := rpcProtocolVersion
+	if p.ProtocolVersion != nil {
+		version = *p.ProtocolVersion
+	}
+	// 版本不支持时直接拒绝，且不改变已声明的能力状态（NACK 沿用旧状态）。
+	if version != rpcProtocolVersion {
+		if !isNotification {
+			s.writeJSON(rpcResponse{
+				ID: id, OK: false, Code: "unsupported_protocol_version",
+				Error: fmt.Sprintf("不支持的 RPC 协议版本 %d（服务端支持 %d）", version, rpcProtocolVersion),
+			})
+		}
+		return
+	}
 	approvals := p.Capabilities.Approvals || p.Capabilities.ToolApproval
 	if approvals {
 		s.clientApprovals.Store(true)
@@ -501,7 +520,7 @@ func (s *rpcServer) handleInitialize(id int64, params json.RawMessage, isNotific
 		return
 	}
 	res := map[string]any{
-		"protocol_version": 1,
+		"protocol_version": rpcProtocolVersion,
 		"server_info": map[string]any{
 			"name":    "deepseek-desktop",
 			"version": appVersion,

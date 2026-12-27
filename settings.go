@@ -287,7 +287,15 @@ func (s *SettingsService) GetSettings() Settings {
 }
 
 // SaveSettings 校验并保存设置到本地配置文件。
+// 串行化整个「落盘 → 替换内存 → 应用进程级开关 → OnSave」提交序列：
+// 否则并发保存可能出现「A 落盘先于 B、但 A 应用开关晚于 B」的磁盘与运行态错配。
 func (s *SettingsService) SaveSettings(settings Settings) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.saveLocked(settings)
+}
+
+func (s *SettingsService) saveLocked(settings Settings) error {
 	// 网关模式（UseGateway）下 API Key 由 DSH 网关管理（读取 ~/.dsh/openai-gateway/api-key），
 	// 无需在设置中填写；仅在直连模式（或网关回退）时需要。
 	if !settings.UseGateway && settings.APIKey == "" {
@@ -342,9 +350,7 @@ func (s *SettingsService) SaveSettings(settings Settings) error {
 	if err := atomicWriteFile(path, data, 0o600); err != nil {
 		return err
 	}
-	s.mu.Lock()
 	s.settings = settings
-	s.mu.Unlock()
 	// 立即生效（无需重启）：更新工具层上限。
 	SetToolOutputLimits(settings.ToolOutputMaxLines, settings.ToolOutputMaxBytes)
 	// A4：ACL 沙箱开关立即生效（进程级配置，与输出上限同构）。
@@ -357,7 +363,7 @@ func (s *SettingsService) SaveSettings(settings Settings) error {
 	}
 	// P1：DSH 插件宿主开关立即生效（关闭时终止长驻进程；开启按需启动）。
 	SetDshPluginHostEnabled(settings.DshPluginHostEnabled, settings.DshPluginHostDir, settings.DshPluginHostNode)
-	// 落盘后再回调（锁外），使 MCP 注册表即时生效（P5-2）。
+	// 落盘后再回调（契约：回调内不得再调用 SaveSettings），使 MCP 注册表即时生效（P5-2）。
 	if s.OnSave != nil {
 		s.OnSave(settings)
 	}

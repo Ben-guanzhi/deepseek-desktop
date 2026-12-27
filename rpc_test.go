@@ -170,3 +170,62 @@ func TestRPCServerUnknownMethod(t *testing.T) {
 		t.Fatalf("错误应含方法名: %s", resp.Error)
 	}
 }
+
+// TestRPCInitializeProtocolVersion 握手必须显式协商版本：
+// 老客户端省略 protocol_version 按 v1 兼容；显式请求不支持的版本返回
+// unsupported_protocol_version，且不得把 capabilities.approvals 置为已声明。
+func TestRPCInitializeProtocolVersion(t *testing.T) {
+	isolatedHome(t)
+	store, err := NewSessionStore()
+	if err != nil {
+		t.Fatalf("NewSessionStore: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	ctx := NewAppContext()
+	ctx.Set("settings", mockSettingsProvider{s: Settings{UseGateway: true}})
+	ctx.Set("sessionStore", store)
+	cs := NewChatService(ctx)
+
+	in := &bytes.Buffer{}
+	out := &bytes.Buffer{}
+	rpc := newRPCServer(in, out, cs, store, ctx)
+	call := func(params string) rpcResponse {
+		_ = json.NewEncoder(in).Encode(rpcRequest{
+			ID: 1, Method: "initialize", Params: json.RawMessage(params),
+		})
+		if err := rpc.Serve(); err != nil {
+			t.Fatalf("Serve: %v", err)
+		}
+		line := strings.TrimSpace(out.String())
+		out.Reset()
+		var resp rpcResponse
+		if err := json.Unmarshal([]byte(line), &resp); err != nil {
+			t.Fatalf("解析响应: %v (%s)", err, line)
+		}
+		return resp
+	}
+
+	// 省略版本：向后兼容
+	legacy := call(`{"capabilities":{"approvals":true}}`)
+	if !legacy.OK {
+		t.Fatalf("省略版本应兼容，实际: %s", legacy.Error)
+	}
+	gotVersion := legacy.Result.(map[string]any)["protocol_version"]
+	if gotVersion != float64(rpcProtocolVersion) {
+		t.Fatalf("protocol_version = %v, want %d", gotVersion, rpcProtocolVersion)
+	}
+
+	// 显式不匹配版本：NACK，且能力状态不变
+	bad := call(`{"protocol_version":999,"capabilities":{"approvals":false}}`)
+	if bad.OK || bad.Code != "unsupported_protocol_version" {
+		t.Fatalf("不支持版本应返回 unsupported_protocol_version，实际 %+v", bad)
+	}
+	res := call(`{"protocol_version":1,"capabilities":{"approvals":false}}`)
+	if !res.OK {
+		t.Fatalf("v1 握手应成功: %s", res.Error)
+	}
+	caps := res.Result.(map[string]any)["capabilities"].(map[string]any)
+	if caps["approvals_enabled"] != true {
+		t.Fatalf("被拒握手不应清除已声明审批能力，实际 %+v", caps["approvals_enabled"])
+	}
+}

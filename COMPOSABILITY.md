@@ -27,7 +27,7 @@
 | **声明式配置 + 进程级效应注入**（P5-2 MCP） | `MCPRegistry`（`mcp.go`） | 声明式 `[]MCPServerConfig` 驱动 stdio/HTTP 子进程生命周期；`MCPToolSource` 于 Phase 6 收编进 AppContext（key `mcpSource`），工具执行经 `toolExecOpts.mcpSource` 透传（`withMCPSource`），不再经 `GetMCPSource()` 全局旁路读取。**勘正（2026-11-17）**：原先的进程全局不是 Σinter——Σinter 是经 context 的读取时拦截（如 StreamChatScoped 的 settings 拦截）；Phase 6 已把该单例迁入 context，原文的类比属修辞 |
 | **Σiso 的文件系统维度**（P5-4 worktree） | `WorktreeRegistry`（`worktree.go`） | 隔离层从「上下文」延伸到「文件系统」：`resolveWorkRoot` 把工具工作根 / AGENTS.md 发现 / Pi cwd / 快照 containment 根统一切到独占 worktree；不支持时降级为恒等映射 |
 | **被签名的依赖声明**（P5-5 更新清单） | `internal/update`（`manifest.go`） | 更新清单用 Ed25519 签名、公钥内置 = provider 的可信来源被固定；下载地址写在被签名的清单里，消除「先下载再校验」的 TOCTOU 窗口；`UpdateService.ApplyDownloadedUpdate` 的「备份 ↔ 还原」是精确逆操作对 |
-| **拒绝时保留最后有效配置**（Envoy xDS NACK，architecture-studies §6.4） | `SettingsService.SaveSettings`（`settings.go`） | 校验归一化 → 序列化 → `atomicWriteFile` 原子落盘**全部成功后**才替换内存值、应用进程级开关并触发 `OnSave`；落盘失败（NACK）时内存、全局开关与插件注册表一律沿用旧有效配置，测试 `TestSaveSettingsNACKKeepsLastValidConfig` |
+| **拒绝时保留最后有效配置**（Envoy xDS NACK，architecture-studies §6.4） | `SettingsService.SaveSettings`（`settings.go`） | 持 `s.mu` 串行化「校验归一化 → 序列化 → `atomicWriteFile` 原子落盘 → 替换内存 → 应用进程级开关 → `OnSave`」整个提交序列；落盘失败（NACK）时内存、全局开关与插件注册表一律沿用旧有效配置，并发保存保证磁盘/内存/最后 `OnSave` 同一提交值。测试 `TestSaveSettingsNACKKeepsLastValidConfig` / `TestSaveSettingsConcurrentLastCommitWins` |
 
 ## 2. 定理 → 测试映射
 

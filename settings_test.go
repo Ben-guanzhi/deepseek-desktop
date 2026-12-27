@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 )
 
@@ -101,5 +102,38 @@ func TestSaveSettingsNACKKeepsLastValidConfig(t *testing.T) {
 	}
 	if callbacks != 0 {
 		t.Fatalf("落盘失败不应触发 OnSave，实际 %d 次", callbacks)
+	}
+}
+
+// TestSaveSettingsConcurrentLastCommitWins 验证并发保存的提交串行化：
+// 磁盘、内存与进程级开关必须始终对应同一个最后提交值，不出现相互覆盖错配。
+func TestSaveSettingsConcurrentLastCommitWins(t *testing.T) {
+	isolatedHome(t)
+	svc := NewSettingsService()
+	var last int
+	svc.OnSave = func(s Settings) { last = s.ToolOutputMaxLines }
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(n int) {
+			defer wg.Done()
+			cfg := Settings{UseGateway: true, ToolOutputMaxLines: 100 + n}
+			if err := svc.SaveSettings(cfg); err != nil {
+				t.Errorf("并发保存 #%d: %v", n, err)
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	got := svc.GetSettings()
+	lines, _ := currentToolOutputLimits()
+	if got.ToolOutputMaxLines != last || lines != last {
+		t.Fatalf("内存/全局开关与最后 OnSave 不一致: mem=%d global=%d last=%d",
+			got.ToolOutputMaxLines, lines, last)
+	}
+	reloaded := NewSettingsService().GetSettings()
+	if reloaded.ToolOutputMaxLines != last {
+		t.Fatalf("磁盘与最后 OnSave 不一致: disk=%d last=%d", reloaded.ToolOutputMaxLines, last)
 	}
 }
