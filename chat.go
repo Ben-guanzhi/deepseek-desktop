@@ -133,6 +133,10 @@ type ChatService struct {
 	usageMu   sync.Mutex
 	lastUsage map[string]*usageInfo
 
+	// compactionThrashMu 守护 compactionThrash（压缩 thrashing 检测，Claude Code 对齐）。
+	compactionThrashMu sync.Mutex
+	compactionThrash   map[string]*compactionThrash
+
 	// goalArmed 自动续跑许可（D1，审计对齐 DSH goal-round-driver 的 process-local
 	// armed 标志）：目标状态本身持久化（session_goals 表），但「要不要自动续跑」
 	// 是进程本地决策——session resume/fork 后需 resume 动作重 arm（与 DSH 语义一致）。
@@ -189,11 +193,12 @@ func (c *ChatService) clock() Clock {
 func NewChatService(ctx *AppContext) *ChatService {
 	c := &ChatService{
 		ctx: ctx, runs: NewRunRegistry(defaultMaxConcurrentRuns),
-		hooks:     NewHookRegistry(),
-		lastUsage: map[string]*usageInfo{},
-		worktrees: NewWorktreeRegistry(),
-		plugins:   NewExternalPluginRegistry(),
-		goalArmed: map[string]bool{},
+		hooks:            NewHookRegistry(),
+		lastUsage:        map[string]*usageInfo{},
+		worktrees:        NewWorktreeRegistry(),
+		plugins:          NewExternalPluginRegistry(),
+		goalArmed:        map[string]bool{},
+		compactionThrash: map[string]*compactionThrash{},
 	}
 	if path, err := permissionsPath(); err == nil {
 		c.perms = NewPermissionSet(path)
@@ -845,6 +850,44 @@ func (c *ChatService) StopChat(sessionID string) {
 // 随会话删除永久残留，也避免新会话复用同一 id 继承旧状态。
 func (c *ChatService) CleanupSession(sessionID string) {
 	c.CleanupSessionRuntime(sessionID)
+}
+
+// thrashBlocked 该会话的自动压缩是否已被 thrashing 检测暂停。
+func (c *ChatService) thrashBlocked(sessionID string) bool {
+	if c == nil {
+		return false
+	}
+	c.compactionThrashMu.Lock()
+	defer c.compactionThrashMu.Unlock()
+	return c.compactionThrash[sessionID].shouldBlock()
+}
+
+// recordThrash 记录一次自动压缩尝试的收益，返回当前连续低收益次数（nil 状态返回 0）。
+func (c *ChatService) recordThrash(sessionID string, lowGain bool) int {
+	if c == nil {
+		return 0
+	}
+	c.compactionThrashMu.Lock()
+	defer c.compactionThrashMu.Unlock()
+	st := c.compactionThrash[sessionID]
+	if st == nil {
+		st = &compactionThrash{}
+		c.compactionThrash[sessionID] = st
+	}
+	st.record(lowGain)
+	return st.consecutiveLow
+}
+
+// clearThrash 解除该会话的压缩暂停（手动压缩成功 / 会话清理）。
+func (c *ChatService) clearThrash(sessionID string) {
+	if c == nil {
+		return
+	}
+	c.compactionThrashMu.Lock()
+	defer c.compactionThrashMu.Unlock()
+	if st := c.compactionThrash[sessionID]; st != nil {
+		st.clear()
+	}
 }
 
 // shutdown 取消全部运行并等待其退出（最多 5 秒），用于应用关闭时避免残留 Pi 子进程。

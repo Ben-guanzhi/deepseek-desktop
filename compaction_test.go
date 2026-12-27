@@ -304,6 +304,35 @@ func summaryServer(t *testing.T, status int, summary string) (*httptest.Server, 
 	return srv, &captured
 }
 
+// echoPromptSummaryServer 返回「与 prompt 等长」的摘要（x 串）——模拟摘要模型
+// 反复产出无收益摘要的空转场景（Claude Code thrashing 检测）。
+func echoPromptSummaryServer(t *testing.T) (*httptest.Server, *string) {
+	t.Helper()
+	var captured string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		captured = string(raw)
+		var req struct {
+			Messages []struct {
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.Unmarshal(raw, &req)
+		prompt := ""
+		if n := len(req.Messages); n > 0 {
+			prompt = req.Messages[n-1].Content
+		}
+		// ASCII 'x'，并补足余量抵消 prompt 前缀开销：
+		// tokens(summary) > tokensBefore → 投影零收益（no_gain）。
+		summary := strings.Repeat("x", (estimateTokens(prompt)+64)*4)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"content": summary}}},
+		})
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &captured
+}
+
 // compactionTestSettings 小窗口设置，让少量消息即可触发压缩。
 func compactionTestSettings() Settings {
 	return Settings{
@@ -620,5 +649,99 @@ func TestSettingsCompactionDefaults(t *testing.T) {
 	reloaded := NewSettingsService().GetSettings()
 	if reloaded.CompactionEnabled {
 		t.Fatalf("显式关闭后不应被默认值覆盖: %+v", reloaded)
+	}
+}
+
+// ─────────────── thrashing 检测（Claude Code 对齐） ───────────────
+
+// TestCompactionThrashDetector 阈值状态机：有收益清零、低收益累计到上限暂停、
+// 手动压缩解除。
+func TestCompactionThrashDetector(t *testing.T) {
+	var st compactionThrash
+	if st.shouldBlock() {
+		t.Fatal("初始不应暂停")
+	}
+	// 交替有收益/低收益：低收益计数必须清零，永不暂停
+	for i := 0; i < 10; i++ {
+		st.record(true)
+		st.record(false)
+	}
+	if st.shouldBlock() || st.consecutiveLow != 0 {
+		t.Fatalf("有收益应清零: %+v", st)
+	}
+	// 连续低收益达到上限 → 暂停
+	for i := 0; i < thrashMaxConsecutiveLowGain; i++ {
+		st.record(true)
+	}
+	if !st.shouldBlock() {
+		t.Fatalf("连续低收益 %d 次应暂停: %+v", thrashMaxConsecutiveLowGain, st)
+	}
+	st.clear()
+	if st.shouldBlock() || st.consecutiveLow != 0 {
+		t.Fatalf("clear 应完全复位: %+v", st)
+	}
+}
+
+// TestCompactionThrashBlocksAutoAndReleasesOnManual 端到端：
+// 摘要模型连续产出无收益摘要（摘要 ≈ 被替换历史长度）→ 自动压缩两次后暂停
+// （第三次不再请求模型）；手动压缩仍可执行并解除暂停。
+func TestCompactionThrashBlocksAutoAndReleasesOnManual(t *testing.T) {
+	// 摘要长度 ≈ prompt 长度（即 ≥ 被替换历史）→ 每轮零净收益：thrash 检测必须
+	// 在连续 2 次低收益后暂停自动压缩，且暂停期间不再请求摘要模型。
+	srv, captured := echoPromptSummaryServer(t)
+	h := newCompactionHarness(t, srv.URL, compactionTestSettings())
+
+	// 两次自动压缩都得到零收益摘要（摘要 ≈ prompt 长度）→ 都不落盘（no_gain），
+	// 且第 2 次后暂停自动压缩。
+	for round := 1; round <= thrashMaxConsecutiveLowGain; round++ {
+		h.fillMessages(t, 20)
+		before, err := h.store.contextView(h.session)
+		if err != nil {
+			t.Fatalf("contextView: %v", err)
+		}
+		if beforeTokens := entriesTokenEstimate(before.Entries) + estimateTokens(before.Summary); beforeTokens <= 2000-1024 {
+			t.Fatalf("round %d 前置条件不成立：应超阈值，实际 %d tokens", round, beforeTokens)
+		}
+		out, err := h.svc.compactContext(h.session, "threshold", srv.URL, "", "test-model", h.settings, false)
+		if err != nil {
+			t.Fatalf("round %d compactContext: %v", round, err)
+		}
+		if out.Compacted || out.Reason != "no_gain" {
+			t.Fatalf("round %d 零收益应跳过落盘: %+v", round, out)
+		}
+	}
+	// 零收益不落盘：只有 2 轮 × 20 条原始消息，没有任何压缩条目
+	rawAfter, _ := h.store.GetMessagesRaw(h.session)
+	if want := thrashMaxConsecutiveLowGain * 20; len(rawAfter) != want {
+		t.Fatalf("no_gain 不应写入压缩条目: raw=%d, want %d", len(rawAfter), want)
+	}
+	if !h.svc.thrashBlocked(h.session) {
+		t.Fatalf("连续 %d 次低收益后应暂停自动压缩", thrashMaxConsecutiveLowGain)
+	}
+
+	// 暂停期间：自动压缩短路返回，不发起任何模型请求
+	*captured = ""
+	h.fillMessages(t, 10)
+	out, err := h.svc.compactContext(h.session, "threshold", srv.URL, "", "test-model", h.settings, false)
+	if err != nil {
+		t.Fatalf("暂停期间 compactContext: %v", err)
+	}
+	if out.Compacted || out.Reason != "thrash_blocked" {
+		t.Fatalf("暂停期间应短路: %+v", out)
+	}
+	if *captured != "" {
+		t.Fatalf("暂停期间不应请求摘要模型: %s", *captured)
+	}
+
+	// 手动压缩不受暂停限制，且成功后解除
+	manual, err := h.svc.compactContext(h.session, "manual", srv.URL, "", "test-model", h.settings, true)
+	if err != nil {
+		t.Fatalf("manual compactContext: %v", err)
+	}
+	if !manual.Compacted {
+		t.Fatalf("手动压缩应执行: %+v", manual)
+	}
+	if h.svc.thrashBlocked(h.session) {
+		t.Fatal("手动压缩成功后应解除暂停")
 	}
 }

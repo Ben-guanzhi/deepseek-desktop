@@ -182,6 +182,53 @@ func needsCompaction(tokens, contextWindow, reserve int) bool {
 	return tokens > contextWindow-reserve
 }
 
+// ── auto 压缩 thrashing 检测（Claude Code：auto compaction 带 thrashing 检测）──
+
+// thrashMinGainPercent 自动压缩的有效收益下限（%）：压缩后 token 高于压缩前的
+// (100-5)% 视为无收益（估算误差带内），记一次低收益。用整数比较避免浮点边界误差。
+const thrashMinGainPercent = 5
+
+// thrashMaxConsecutiveLowGain 连续低收益达到该次数时暂停自动压缩，
+// 直到手动压缩或会话清空/删除——摘要模型反复产出「与被替换历史等长」的
+// 摘要时，每轮都会白跑一次 LLM 且 token 不降（空转）。
+const thrashMaxConsecutiveLowGain = 2
+
+// compactionThrash 单会话的压缩空转状态（auto-only；manual/overflow 不受限）。
+type compactionThrash struct {
+	blocked        bool
+	consecutiveLow int
+}
+
+// shouldBlock 返回是否应暂停自动压缩。
+func (t *compactionThrash) shouldBlock() bool {
+	return t != nil && t.blocked
+}
+
+// record 记录一次自动压缩尝试的收益：低收益累计，达到上限则暂停；
+// 有收益即清零（短暂一次低收益不触发暂停）。
+func (t *compactionThrash) record(lowGain bool) {
+	if t == nil {
+		return
+	}
+	if !lowGain {
+		t.consecutiveLow = 0
+		return
+	}
+	t.consecutiveLow++
+	if t.consecutiveLow >= thrashMaxConsecutiveLowGain {
+		t.blocked = true
+	}
+}
+
+// clear 解除暂停（手动压缩 / 会话清空 / 删除）。
+func (t *compactionThrash) clear() {
+	if t == nil {
+		return
+	}
+	t.blocked = false
+	t.consecutiveLow = 0
+}
+
 // findCutPoint 计算压缩切点：返回 cut（messages[cut:] 原样保留）与是否切在
 // user 消息跨度内部（split）。
 //
@@ -456,7 +503,7 @@ func truncateForLog(s string, max int) string {
 // CompactionOutcome 一次压缩的结果（供 UI / 日志 / 测试断言）。
 type CompactionOutcome struct {
 	Compacted     bool   `json:"compacted"`
-	Reason        string `json:"reason"` // threshold | manual | overflow | none
+	Reason        string `json:"reason"` // threshold | manual | overflow | no_gain | thrash_blocked | none
 	Summary       string `json:"summary"`
 	FirstKeptUID  string `json:"firstKeptUID"`
 	TokensBefore  int    `json:"tokensBefore"`
@@ -759,6 +806,12 @@ func (c *ChatService) compactContext(sessionID, reason, baseURL, apiKey, model s
 	if !force && !needsCompaction(tokensBefore, window, reserve) {
 		return &CompactionOutcome{Compacted: false, Reason: "none", TokensBefore: tokensBefore}, nil
 	}
+	// thrashing 检测（仅限 threshold 触发；manual/overflow 由用户显式发起不受限）：
+	// 暂停期间不再白跑摘要模型，返回可区分的 reason 供日志/事件观察。
+	if reason == "threshold" && c.thrashBlocked(sessionID) {
+		log.Printf("上下文压缩：会话 %s 因连续低收益暂停自动压缩（thrash），需手动压缩解除", sessionID)
+		return &CompactionOutcome{Compacted: false, Reason: "thrash_blocked", TokensBefore: tokensBefore}, nil
+	}
 	// 没有可摘要的内容（例如只有 1 条消息）→ 空操作，避免浪费一次模型调用。
 	if len(view.Entries) < 2 {
 		return &CompactionOutcome{Compacted: false, Reason: "none", TokensBefore: tokensBefore}, nil
@@ -816,6 +869,32 @@ func (c *ChatService) compactContext(sessionID, reason, baseURL, apiKey, model s
 	readFiles, modifiedFiles := mergeSummaryFileLists(view.Summary, summary)
 	summary = appendFileListsToSummary(summary, readFiles, modifiedFiles)
 
+	// thrashing 检测（仅 threshold；manual/overflow 显式发起、不受限）：
+	// 投影压缩后 token——与落盘后 contextView 重算同源，等价于事后实测。
+	// 收益 < 5% 记一次低收益；投影零收益则**不落盘**：用等长摘要换掉逐字原文
+	// 没有收益，还要让后续每轮继续白跑摘要模型（Claude Code：auto compaction thrash）。
+	if reason == "threshold" {
+		projected := estimateTokens(summary) + entriesTokenEstimate(view.Entries[cut:])
+		lowGain := projected*100 > tokensBefore*(100-thrashMinGainPercent)
+		n := c.recordThrash(sessionID, lowGain)
+		if projected >= tokensBefore {
+			log.Printf("上下文压缩无收益（no_gain，连续低收益 %d/%d）：会话 %s %d → 投影 %d tokens，放弃落盘",
+				n, thrashMaxConsecutiveLowGain, sessionID, tokensBefore, projected)
+			out := &CompactionOutcome{
+				Compacted:    false,
+				Reason:       "no_gain",
+				TokensBefore: tokensBefore,
+				TokensAfter:  projected,
+			}
+			emitCompactionEnd(app, sessionID, out, nil)
+			return out, nil
+		}
+		if lowGain {
+			log.Printf("上下文压缩收益不足（连续低收益 %d/%d）：会话 %s %d → 投影 %d tokens",
+				n, thrashMaxConsecutiveLowGain, sessionID, tokensBefore, projected)
+		}
+	}
+
 	firstKeptUID := view.Entries[cut].UID
 	tx, err := store.db.Begin()
 	if err != nil {
@@ -835,7 +914,10 @@ func (c *ChatService) compactContext(sessionID, reason, baseURL, apiKey, model s
 		emitCompactionEnd(app, sessionID, nil, err)
 		return nil, err
 	}
-
+	// 手动压缩成功即解除 thrash 暂停（Claude Code：手动干预恢复自动压缩）。
+	if reason == "manual" {
+		c.clearThrash(sessionID)
+	}
 	// 压缩后重新估算，供 UI / 日志使用
 	after, err := store.contextView(sessionID)
 	if err != nil {

@@ -232,6 +232,10 @@ func (c *ChatService) CleanupSessionRuntime(sessionID string) {
 	clearObservations(sessionID)
 	// ④ 重复调用劝导窗口
 	c.repeatTracker().clear(sessionID)
+	// ⑤ 压缩 thrashing 状态（会话删除后复用同 id 不继承暂停）
+	c.compactionThrashMu.Lock()
+	delete(c.compactionThrash, sessionID)
+	c.compactionThrashMu.Unlock()
 }
 
 // CleanupAllSessionRuntime 应用关闭时清理全部会话的进程内存态（审计 H3）。

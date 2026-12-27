@@ -28,6 +28,7 @@
 | **Σiso 的文件系统维度**（P5-4 worktree） | `WorktreeRegistry`（`worktree.go`） | 隔离层从「上下文」延伸到「文件系统」：`resolveWorkRoot` 把工具工作根 / AGENTS.md 发现 / Pi cwd / 快照 containment 根统一切到独占 worktree；不支持时降级为恒等映射 |
 | **被签名的依赖声明**（P5-5 更新清单） | `internal/update`（`manifest.go`） | 更新清单用 Ed25519 签名、公钥内置 = provider 的可信来源被固定；下载地址写在被签名的清单里，消除「先下载再校验」的 TOCTOU 窗口；`UpdateService.ApplyDownloadedUpdate` 的「备份 ↔ 还原」是精确逆操作对 |
 | **拒绝时保留最后有效配置**（Envoy xDS NACK，architecture-studies §6.4） | `SettingsService.SaveSettings`（`settings.go`） | 持 `s.mu` 串行化「校验归一化 → 序列化 → `atomicWriteFile` 原子落盘 → 替换内存 → 应用进程级开关 → `OnSave`」整个提交序列；落盘失败（NACK）时内存、全局开关与插件注册表一律沿用旧有效配置，并发保存保证磁盘/内存/最后 `OnSave` 同一提交值。测试 `TestSaveSettingsNACKKeepsLastValidConfig` / `TestSaveSettingsConcurrentLastCommitWins` |
+| **空转检测与自动暂停**（auto compaction thrashing，architecture-studies §5.3 Claude Code） | `compactionThrash` 状态机（`compaction.go`）+ `compactContext` 闸门 | threshold 压缩先投影压缩后 token：收益 <5% 记低收益，投影 ≥ 现值直接**不落盘**（`no_gain`）；连续 2 次低收益暂停自动压缩（`thrash_blocked` 短路，不再请求摘要模型）——摘要模型反复产出无收益摘要时不再每轮白跑一次 LLM。手动/溢出压缩显式发起不受限，手动成功与会话清理复位状态。测试 `TestCompactionThrashDetector` / `TestCompactionThrashBlocksAutoAndReleasesOnManual` |
 
 ## 2. 定理 → 测试映射
 
